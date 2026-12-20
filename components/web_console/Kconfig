@@ -1,0 +1,5 @@
+menu "Relay Web Console"
+    config RELAY_WEB_CACHE_CONTROL
+        string "Cache-Control header for embedded pages"
+        default "no-store"
+endmenu

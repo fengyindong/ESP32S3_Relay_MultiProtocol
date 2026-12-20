@@ -1,0 +1,11 @@
+{
+    "idf.currentSetup": "C:\\ESP-IDF\\.espressif\\v6.1.1\\esp-idf",
+    "clangd.path": "C:\\Espressif\\tools\\esp-clangd\\esp-21.1.3_20260408\\esp-clangd\\bin\\clangd.exe",
+    "clangd.arguments": [
+      "--background-index",
+      "--query-driver=**",
+      "--compile-commands-dir=c:\\Users\\Administrator\\Desktop\\ESP32S3_Relay_MultiProtocol\\build"
+    ],
+    "idf.port": "COM21",
+    "idf.flashType": "UART"
+}

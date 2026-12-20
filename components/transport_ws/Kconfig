@@ -1,0 +1,5 @@
+menu "Relay WebSocket Transport"
+    config RELAY_WS_LOG_JOIN
+        bool "Log WebSocket client connections"
+        default y
+endmenu

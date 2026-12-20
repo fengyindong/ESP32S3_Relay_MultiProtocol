@@ -1,0 +1,8 @@
+menu "Relay Application"
+    config RELAY_APP_BOOT_BROADCAST
+        bool "Broadcast boot state event at startup"
+        default y
+        help
+            Sends a v2 state(event=boot) to all registered broadcast sinks
+            once every layer has been initialized.
+endmenu

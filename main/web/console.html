@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<!--
+  控制台页 · 由 main/CMakeLists.txt 的 EMBED_TXTFILES 内嵌进固件
+  对应后端端点：
+    GET  /api/status          设备运行信息      GET/POST /api/config    配置读写
+    POST <cmd_path>           统一协议命令入口  GET <state_path>        全量状态快照
+    GET  <events_path>        SSE 主动上报      WS  <ws.path>           文本帧命令通道
+  前端只构造/解析统一 JSON 协议 v2，HTTP / WS / MQTT 三种通道由"控制通道"切换。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32-S3 多协议继电器控制台</title>
+<style>
+  :root{--bg:#f2f5fa;--card:#fff;--fg:#1c2434;--mut:#7a869c;--line:#e3e9f2;--brand:#2563eb;--on:#16a34a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 16px 44px;background:var(--bg);color:var(--fg);
+       font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-size:13px}
+  .wrap{max-width:1080px;margin:0 auto}
+  header{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:14px}
+  h1{font-size:19px;margin:0}
+  .sub{font-size:11px;color:var(--mut);margin-top:4px}
+  .pill{margin-left:auto;background:var(--card);border:1px solid var(--line);border-radius:999px;
+        padding:6px 12px;font-size:11px}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--on);margin-right:6px}
+  .pill.off .dot{background:#ef4444}
+  .meta{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px}
+  .meta span{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:11px;color:var(--mut)}
+  .meta b{color:var(--fg)}
+  h2{font-size:14px;margin:0 0 12px}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+  #cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:11px}
+  .card{border:1px solid var(--line);border-radius:10px;padding:12px;background:#fbfcfe}
+  .card.on{border-color:#bbf7d0;background:#f4fcf7}
+  .card h3{margin:0 0 3px;font-size:13px}
+  .card small{color:var(--mut);font-size:11px}
+  .badge{float:right;font-size:10px;font-weight:700;padding:3px 7px;border-radius:5px;background:#eef1f6;color:var(--mut)}
+  .badge.on{background:#dcfce7;color:var(--on)}
+  .row{display:flex;gap:5px;margin-top:10px}
+  button{border:1px solid var(--line);background:#fff;color:var(--fg);border-radius:7px;
+         padding:7px 10px;font-size:12px;cursor:pointer}
+  button:hover{border-color:var(--brand);color:var(--brand)}
+  button.pri{background:var(--brand);border-color:var(--brand);color:#fff}
+  button.pri:hover{background:#1d4ed8;color:#fff}
+  button.green{background:var(--on);border-color:var(--on);color:#fff}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px 14px}
+  label{display:block;font-size:11px;color:var(--mut);margin:0 0 4px}
+  input,select,textarea{width:100%;padding:8px 9px;border:1px solid var(--line);border-radius:7px;
+         font-size:12px;background:#fbfcfe;color:var(--fg);font-family:inherit}
+  textarea{min-height:90px;font-family:ui-monospace,Consolas,monospace;font-size:11px}
+  .group{border:1px solid var(--line);border-radius:9px;padding:12px;margin-bottom:10px}
+  .group h3{margin:0 0 10px;font-size:12px;color:var(--brand)}
+  .two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:700px){.two{grid-template-columns:1fr}}
+  #log{font-family:ui-monospace,Consolas,monospace;font-size:11px;max-height:180px;overflow:auto}
+  #log div{border-bottom:1px dashed var(--line);padding:3px 0}
+  #log span{color:var(--brand);margin-right:8px}
+  .msg{font-size:11px;margin-top:8px;min-height:16px;color:#b45309}
+  .tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+  .tabs button.act{background:var(--brand);color:#fff;border-color:var(--brand)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div><h1>ESP32-S3 多协议继电器控制台</h1>
+      <div class="sub">统一应用层协议 v2 · MQTT / WebSocket / HTTP 可切换</div></div>
+    <div class="pill" id="conn"><span class="dot"></span><span id="connText">连接中</span></div>
+  </header>
+  <div class="meta">
+    <span>设备 <b id="mDev">—</b></span><span>IP <b id="mIp">—</b></span>
+    <span>协议 <b>v2</b></span><span>状态版本 rev <b id="mRev">—</b></span>
+    <span>上行 seq <b id="mSeq">—</b></span><span>信号 <b id="mRssi">—</b></span>
+    <span>运行 <b id="mUp">—</b></span><span>控制通道 <b id="mChan">HTTP</b></span>
+  </div>
+
+  <div class="panel">
+    <div class="tabs">
+      <button id="tabHttp" class="act" onclick="setChannel('http')">HTTP</button>
+      <button id="tabWs" onclick="setChannel('ws')">WebSocket</button>
+      <button onclick="refreshAll()">刷新状态</button>
+      <button onclick="sendBuilt('all-on')">全部开启</button>
+      <button onclick="sendBuilt('all-off')">全部关闭</button>
+    </div>
+    <div id="cards"><div>正在读取状态…</div></div>
+  </div>
+
+  <div class="two">
+    <div>
+      <div class="panel"><h2>手动发送命令（协议 v2 JSON）</h2>
+        <textarea id="cmdBox" spellcheck="false"></textarea>
+        <div class="row"><button class="pri" onclick="sendRaw()">发送命令</button>
+          <button onclick="fillExample('set')">set 示例</button>
+          <button onclick="fillExample('get')">get 示例</button>
+          <button onclick="fillExample('pulse')">pulse 示例</button></div>
+        <div class="msg" id="cmdMsg"></div>
+      </div>
+      <div class="panel"><h2>指令日志</h2><div id="log"></div></div>
+    </div>
+
+    <div class="panel"><h2>配置（保存到 NVS）</h2>
+      <div class="group"><h3>WiFi 与 IP</h3><div class="grid">
+        <div><label>SSID（留空 = AP 配网模式）</label><input id="cSsid"></div>
+        <div><label>WiFi 密码</label><input id="cWifiPass" type="password" placeholder="留空表示不修改"></div>
+        <div><label>主机名</label><input id="cHost"></div>
+        <div><label>IP 模式</label><select id="cIpMode"><option value="dhcp">dhcp 动态</option><option value="static">static 静态</option></select></div>
+        <div><label>静态 IP</label><input id="cAddr"></div>
+        <div><label>网关</label><input id="cGw"></div>
+        <div><label>掩码</label><input id="cMask"></div>
+        <div><label>DNS</label><input id="cDns"></div>
+      </div></div>
+
+      <div class="group"><h3>MQTT</h3><div class="grid">
+        <div><label>启用</label><select id="cMqEn"><option value="1">true</option><option value="0">false</option></select></div>
+        <div><label>Broker URI</label><input id="cMqUri"></div>
+        <div><label>用户名</label><input id="cMqUser"></div>
+        <div><label>密码</label><input id="cMqPass" type="password" placeholder="留空表示不修改"></div>
+        <div><label>命令主题 cmd_topic</label><input id="cMqCmd"></div>
+        <div><label>状态主题 state_topic</label><input id="cMqState"></div>
+        <div><label>QoS</label><select id="cMqQos"><option>0</option><option>1</option><option>2</option></select></div>
+        <div><label>始终广播到 state_topic</label><select id="cMqBc"><option value="1">true</option><option value="0">false</option></select></div>
+      </div></div>
+
+      <div class="group"><h3>WebSocket / HTTP</h3><div class="grid">
+        <div><label>WS 模式</label><select id="cWsMode"><option value="server">server（设备内嵌）</option><option value="client">client（预留）</option></select></div>
+        <div><label>WS 路径</label><input id="cWsPath"></div>
+        <div><label>WS URI（client 用）</label><input id="cWsUri"></div>
+        <div><label>WS 启用</label><select id="cWsEn"><option value="1">true</option><option value="0">false</option></select></div>
+        <div><label>HTTP 命令端点</label><input id="cHttpCmd"></div>
+        <div><label>HTTP 状态端点</label><input id="cHttpState"></div>
+        <div><label>SSE 端点</label><input id="cHttpEvents"></div>
+        <div><label>命令要求 token</label><select id="cHttpTok"><option value="1">true</option><option value="0">false</option></select></div>
+      </div></div>
+
+      <div class="group"><h3>继电器</h3><div class="grid">
+        <div><label>通道数</label><input id="cCount" type="number" min="1" max="8"></div>
+        <div><label>上电恢复</label><select id="cRestore"><option value="last">last</option><option value="all_off">all_off</option></select></div>
+        <div><label>低电平有效</label><select id="cLow"><option value="0">false</option><option value="1">true</option></select></div>
+        <div><label>最小间隔 ms</label><input id="cMin" type="number"></div>
+      </div></div>
+
+      <div class="row"><button class="pri" onclick="saveCfg()">保存并应用</button>
+        <button onclick="exportCfg()">导出配置</button>
+        <button onclick="logout()">退出登录</button>
+        <button onclick="factoryReset()">恢复出厂</button></div>
+      <div class="msg" id="cfgMsg"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ==========================================================================
+ * JS 分区：
+ *   全局状态与工具 → 卡片渲染/统一消息处理 → 控制通道切换 → 命令发送
+ *   → 实时通道(WS/SSE) → 配置表单读写 → 启动流程
+ * 关键约定：所有上行解析都经 applyMsg()，保证三种传输看到同样的 state/ack/error。
+ * ========================================================================== */
+var CFG = null, STATE = [], channel = 'http', ws = null, sse = null;
+var lastSeq = 0, cmdPath = '/api/relay', statePath = '/api/state';
+
+function log(s){
+  var box=document.getElementById('log');
+  box.insertAdjacentHTML('afterbegin','<div><span>'+new Date().toLocaleTimeString('zh-CN',{hour12:false})+'</span>'+s+'</div>');
+  while(box.children.length>40) box.removeChild(box.lastChild);
+}
+function setOnline(ok){
+  var p=document.getElementById('conn');
+  p.classList.toggle('off',!ok);
+  document.getElementById('connText').textContent = ok ? '设备在线' : '连接断开';
+}
+/* 生成唯一命令 id：协议幂等与 ack/state 的 ref 关联都依赖它 */
+function cid(){ return 'c-'+Date.now().toString(16)+'-'+Math.random().toString(16).slice(2,6); }
+
+/* 按 hello 下发的通道数动态生成卡片，不把路数写死在前端 */
+function buildCards(n){
+  var html='';
+  for(var i=1;i<=n;i++){
+    html+='<div class="card" id="card-'+i+'"><span class="badge" id="badge-'+i+'">OFF</span>'+
+      '<h3>通道 '+i+'</h3><small id="gpio-'+i+'">GPIO —</small><div class="row">'+
+      '<button class="green" onclick="chCmd('+i+',\'on\')">开</button>'+
+      '<button onclick="chCmd('+i+',\'off\')">关</button>'+
+      '<button onclick="chCmd('+i+',\'toggle\')">翻转</button>'+
+      '<button onclick="pulse('+i+')">点动</button></div></div>';
+  }
+  document.getElementById('cards').innerHTML=html;
+}
+
+/* 统一的协议消息处理：state / hello / ack / error 都走这里 */
+function applyMsg(j){
+  if(!j || !j.type) return;
+  if(j.seq){
+    if(lastSeq && j.seq > lastSeq + 1) { log('seq 跳号 ('+lastSeq+' -> '+j.seq+')，请求全量快照'); sendBuilt('get'); }
+    lastSeq = j.seq;
+    document.getElementById('mSeq').textContent=j.seq;
+  }
+  if(j.dev) document.getElementById('mDev').textContent=j.dev;
+  if(j.rev !== undefined) document.getElementById('mRev').textContent=j.rev;
+  if(j.type==='hello'){
+    buildCards(j.channels || 8);
+    log('hello: fw='+j.fw+' channels='+j.channels);
+    return;
+  }
+  if(j.type==='ack'){ log('ack <- ref='+j.ref+' phase='+j.phase); return; }
+  if(j.type==='error'){ log('[ERR] '+j.code+' '+(j.message||'')+' '+(j.hint||'')); return; }
+  if(j.type==='state'){
+    var arr=j.channels||[];
+    if(!document.getElementById('card-1')) buildCards(CFG && CFG.relay ? CFG.relay.count : 8);
+    arr.forEach(function(p){
+      var c=document.getElementById('card-'+p.ch), b=document.getElementById('badge-'+p.ch);
+      if(!c) return;
+      var on = p.value==='on';
+      c.classList.toggle('on',on);
+      b.classList.toggle('on',on);
+      b.textContent = on?'ON':'OFF';
+      document.getElementById('gpio-'+p.ch).textContent='physical='+p.physical;
+    });
+    if(j.event) log('state '+j.event+(j.ref?' ref='+j.ref:'')+' rev='+(j.rev||0)+(j.result?' '+j.result:''));
+    setOnline(true);
+  }
+}
+
+/* 切换控制通道：仅改变命令的"发送方式"，状态始终由 WS/SSE 统一接收 */
+function setChannel(c){
+  channel=c;
+  document.getElementById('tabHttp').classList.toggle('act',c==='http');
+  document.getElementById('tabWs').classList.toggle('act',c==='ws');
+  document.getElementById('mChan').textContent = c==='ws'?'WebSocket':'HTTP';
+  log('切换控制通道: '+c);
+  if(c==='ws' && (!ws || ws.readyState!==1)) openWs();
+}
+
+/* 统一命令出口：HTTP POST / WS 文本帧；补齐 v/type/id 后发出 */
+function cmd(o, via){
+  var v = via || channel;
+  if(!o.id) o.id=cid();
+  log((v==='ws'?'WS':'HTTP')+' -> '+JSON.stringify(o));
+  if(v==='ws'){
+    if(ws && ws.readyState===1){ ws.send(JSON.stringify(o)); return; }
+    log('WS 不可用，降级为 HTTP'); v='http';
+  }
+  fetch(cmdPath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)})
+    .then(function(r){return r.json();}).then(applyMsg)
+    .catch(function(e){ log('[ERR] HTTP '+e.message); setOnline(false); });
+}
+
+function chCmd(ch,value){ cmd({v:2,type:'cmd',action:'set',ack_mode:'final',targets:[{ch:ch,value:value}]}); }
+function pulse(ch){ cmd({v:2,type:'cmd',action:'pulse',targets:[{ch:ch,ms:500}]}); }
+function sendBuilt(k){
+  if(k==='get'){ cmd({v:2,type:'cmd',action:'get'}); return; }
+  var targets=[], n=(CFG&&CFG.relay&&CFG.relay.count)||8;
+  for(var i=1;i<=n;i++) targets.push({ch:i,value:k==='all-on'?'on':'off'});
+  cmd({v:2,type:'cmd',action:'set',targets:targets});
+}
+/* 把协议示例填进手工发送区，便于直接验证 set/get/pulse/ping */
+function fillExample(k){
+  var box=document.getElementById('cmdBox');
+  if(k==='set') box.value=JSON.stringify({v:2,type:'cmd',id:cid(),action:'set',ack_mode:'both',ttl:5000,
+    targets:[{ch:1,value:'on'},{ch:2,value:'toggle'}]},null,2);
+  else if(k==='get') box.value=JSON.stringify({v:2,type:'cmd',id:cid(),action:'get'},null,2);
+  else box.value=JSON.stringify({v:2,type:'cmd',id:cid(),action:'pulse',targets:[{ch:3,ms:500}]},null,2);
+}
+function sendRaw(){
+  var t=document.getElementById('cmdBox').value.trim();
+  try{ cmd(JSON.parse(t)); document.getElementById('cmdMsg').textContent='已发送'; }
+  catch(e){ document.getElementById('cmdMsg').textContent='JSON 语法错误: '+e.message; }
+}
+
+/* WebSocket 文本帧通道：收到 JSON 直接交给 applyMsg() */
+function openWs(){
+  var path=(CFG&&CFG.protocols&&CFG.protocols.ws&&CFG.protocols.ws.path)||'/ws';
+  var url=(location.protocol==='https:'?'wss://':'ws://')+location.host+path;
+  try{
+    ws=new WebSocket(url);
+    ws.onmessage=function(e){ try{ applyMsg(JSON.parse(e.data)); }catch(err){ log('[ERR] WS 消息解析失败'); } };
+    ws.onopen=function(){ log('WS 已连接 '+url); setOnline(true); };
+    ws.onclose=function(){ log('WS 断开，启用 SSE 备用'); setOnline(false); openSse(); };
+  }catch(e){ log('[ERR] WS '+e.message); }
+}
+/* SSE 主动上报通道：EventSource 断线自动重连，首帧为 hello */
+function openSse(){
+  if(sse) sse.close();
+  var p=(CFG&&CFG.protocols&&CFG.protocols.http&&CFG.protocols.http.events_path)||'/api/events';
+  try{
+    sse=new EventSource(p);
+    sse.onmessage=function(e){ try{ applyMsg(JSON.parse(e.data)); }catch(err){} };
+    sse.onopen=function(){ log('SSE 已连接'); setOnline(true); };
+  }catch(e){ log('[ERR] SSE '+e.message); }
+}
+
+/* 初始化/刷新：拉状态、配置、快照，并同步端点路径到界面 */
+function refreshAll(){
+  fetch('/api/status').then(function(r){ if(r.status===401){location.href='/login';return null;} return r.json(); })
+    .then(function(j){ if(!j) return;
+      document.getElementById('mIp').textContent=j.ip;
+      document.getElementById('mDev').textContent=j.dev;
+      document.getElementById('mRssi').textContent=j.rssi+' dBm';
+      document.getElementById('mUp').textContent=Math.floor(j.uptime_s/60)+' min';
+      setOnline(true);
+    }).catch(function(){setOnline(false);});
+  fetch('/api/config').then(function(r){return r.json();}).then(function(j){ CFG=j; fillCfg(j); }).catch(function(){});
+  fetch(statePath).then(function(r){return r.json();}).then(applyMsg).catch(function(){});
+}
+function fillCfg(c){
+  var set=function(id,v){ var e=document.getElementById(id); if(e && v!==undefined && v!==null) e.value=v; };
+  set('cSsid',c.wifi.ssid); set('cHost',c.wifi.hostname);
+  set('cIpMode',c.ip.mode); set('cAddr',c.ip.static.addr); set('cGw',c.ip.static.gw);
+  set('cMask',c.ip.static.mask); set('cDns',c.ip.static.dns);
+  var m=c.protocols.mqtt, w=c.protocols.ws, h=c.protocols.http, r=c.relay;
+  set('cMqEn',m.enabled?1:0); set('cMqUri',m.uri); set('cMqUser',m.user); set('cMqCmd',m.cmd_topic);
+  set('cMqState',m.state_topic); set('cMqQos',m.qos); set('cMqBc',m.always_broadcast?1:0);
+  set('cWsMode',w.mode); set('cWsPath',w.path); set('cWsUri',w.uri); set('cWsEn',w.enabled?1:0);
+  set('cHttpCmd',h.cmd_path); set('cHttpState',h.state_path); set('cHttpEvents',h.events_path);
+  set('cHttpTok',h.require_token?1:0);
+  set('cCount',r.count); set('cRestore',r.restore); set('cLow',r.active_low?1:0); set('cMin',r.min_interval_ms);
+  cmdPath=h.cmd_path; statePath=h.state_path;
+  buildCards(r.count);
+  if(!ws || ws.readyState!==1) openWs();   /* 拿到真实 ws.path 后再连接 */
+}
+function val(id){ return document.getElementById(id).value; }
+/* 收集表单 → 组装配置补丁 → POST /api/config，按返回的提示处理重启/重连 */
+function saveCfg(){
+  var patch={
+    wifi:{ssid:val('cSsid'),hostname:val('cHost')},
+    ip:{mode:val('cIpMode'),static:{addr:val('cAddr'),gw:val('cGw'),mask:val('cMask'),dns:val('cDns')}},
+    protocols:{
+      mqtt:{enabled:val('cMqEn')==='1',uri:val('cMqUri'),user:val('cMqUser'),
+            cmd_topic:val('cMqCmd'),state_topic:val('cMqState'),qos:parseInt(val('cMqQos')),
+            always_broadcast:val('cMqBc')==='1'},
+      ws:{enabled:val('cWsEn')==='1',mode:val('cWsMode'),uri:val('cWsUri'),path:val('cWsPath')},
+      http:{cmd_path:val('cHttpCmd'),state_path:val('cHttpState'),events_path:val('cHttpEvents'),
+            require_token:val('cHttpTok')==='1'}
+    },
+    relay:{count:parseInt(val('cCount')),restore:val('cRestore'),
+           active_low:val('cLow')==='1',min_interval_ms:parseInt(val('cMin'))}
+  };
+  if(val('cWifiPass')) patch.wifi.password=val('cWifiPass');
+  if(val('cMqPass')) patch.protocols.mqtt.password=val('cMqPass');
+  fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)})
+    .then(function(r){return r.json();}).then(function(j){
+      var m=document.getElementById('cfgMsg');
+      if(!j.ok){ m.textContent='保存失败：'+(j.message||''); return; }
+      m.textContent = j.ap_mode ? '已保存，设备将重启进入 AP 配网模式（默认 192.168.4.1）'
+                   : '已保存。当前 IP '+j.current_ip+(j.restart_http_required?'；HTTP 端点变更需重启设备':'');
+      log('配置已保存并应用');
+      if(j.ap_mode) setTimeout(function(){ location.href='http://192.168.4.1/'; },6000);
+    }).catch(function(e){ document.getElementById('cfgMsg').textContent='请求失败 '+e.message; });
+}
+function exportCfg(){ log('当前配置: '+JSON.stringify(CFG)); }
+function logout(){ fetch('/api/logout',{method:'POST'}).then(function(){location.href='/login';}); }
+function factoryReset(){
+  if(!confirm('确定恢复出厂配置？将清除 WiFi、IP、认证与协议设置。')) return;
+  fetch('/api/config/reset',{method:'POST'}).then(function(){ location.href='http://192.168.4.1/login'; });
+}
+
+fillExample('set');
+refreshAll();
+setInterval(function(){ if(channel==='http') fetch(statePath).then(function(r){return r.json();}).then(applyMsg).catch(function(){}); }, 3000);
+</script>
+</body>
+</html>

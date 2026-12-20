@@ -1,0 +1,8 @@
+menu "Relay HTTP Transport"
+    config RELAY_HTTP_MAX_URI_HANDLERS
+        int "Maximum registered URI handlers"
+        default 32
+    config RELAY_HTTP_SSE_KEEPALIVE_MS
+        int "SSE keepalive interval (ms)"
+        default 500
+endmenu

@@ -1,0 +1,11 @@
+menu "Relay TCP Client Transport"
+    config RELAY_TCP_TASK_STACK
+        int "TCP client task stack size (bytes)"
+        default 4096
+    config RELAY_TCP_RX_BUFFER
+        int "Receive buffer size (bytes)"
+        default 1024
+    config RELAY_TCP_CONNECT_TIMEOUT_MS
+        int "Socket connect timeout (ms)"
+        default 3000
+endmenu

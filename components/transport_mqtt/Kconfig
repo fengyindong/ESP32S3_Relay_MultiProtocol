@@ -1,0 +1,8 @@
+menu "Relay MQTT Transport"
+    config RELAY_MQTT_HELLO_ON_CONNECT
+        bool "Publish hello message when broker connects"
+        default y
+        help
+            Sends a v2 hello (capabilities, channel count, firmware version)
+            to state_topic right after MQTT_EVENT_CONNECTED.
+endmenu

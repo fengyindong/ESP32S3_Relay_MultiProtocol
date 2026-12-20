@@ -1,0 +1,6 @@
+dependencies:
+  idf: ">=6.0"
+  # ESP-IDF v6.x 起 cJSON 不再随 IDF 内置发布（旧版组件名 "json" 已删除），
+  # 改由组件仓库提供；组件名会被规范化为 espressif__cjson。
+  espressif/cjson: "*"
+  espressif/mqtt: "^1.2.0"

@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<!--
+  控制台页 · 由 components/web_console/CMakeLists.txt 的 EMBED_TXTFILES 内嵌进固件
+  UI 风格   串口服务器控制台：深色顶栏 + 深蓝侧栏 +
+  白色内容区 + 蓝色标题 + 右对齐标签表单 + 蓝灰渐变按钮。
+
+  对应后端端点：
+    GET  /api/status            设备运行信息       GET/POST /api/config   配置读写
+    POST /api/config/reset      恢复出厂           POST /api/reboot       重启设备
+    GET  /api/wifi/scan         扫描附近 AP        POST /api/password     修改密码
+    POST <cmd_path>             统一协议命令入口   GET  <state_path>      全量状态快照
+    GET  <events_path>          SSE 主动上报      WS   <ws.path>         文本帧命令通道
+
+  JS 分区：① 工具函数  ② 配置回填/状态刷新  ③ 页面路由  ④ 各页保存
+           ⑤ 统一协议命令与 GPIO 渲染  ⑥ SSE 实时通道  ⑦ 事件绑定与启动
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32-S3 控制台</title>
+<style>
+:root{
+  --top:#2d333b; --side:#2b3d4f; --side-hi:#3a5469; --hi:#eaf218;
+  --blue:#0066cc; --btn-a:#6f9fc1; --btn-b:#4a7b9c; --btn-edge:#3c6a89;
+  --line:#8a97a5; --fg:#333; --muted:#78828e; --rowline:#edf0f4; --page:#fff;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;display:flex;flex-direction:column;background:#eef1f5;color:var(--fg);
+     font:14px/1.5 "Microsoft YaHei","Segoe UI",-apple-system,sans-serif}
+/* ---------- 顶栏 ---------- */
+.topbar{height:36px;flex:0 0 36px;background:var(--top);color:#fff;display:flex;align-items:center;
+        padding:0 14px;font-size:13px;letter-spacing:.3px}
+.brand{font-weight:700;font-size:15px;white-space:nowrap}
+.slogan{margin-left:22px;color:#cfd6dd;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.top-right{margin-left:auto;display:flex;align-items:center;gap:8px}
+.top-right select{height:24px;border:1px solid #5b6672;background:#fff;color:#333;font-size:12px;padding:0 4px}
+.topbtn{height:24px;padding:0 12px;border:1px solid #5b6672;background:#fff;color:#333;
+        font-size:12px;cursor:pointer}
+.topbtn:hover{background:#e8eef4}
+/* ---------- 主体 ---------- */
+.body{flex:1;display:flex;min-height:0}
+.side{width:220px;flex:0 0 220px;background:var(--side);color:#e4eaf0;display:flex;flex-direction:column}
+.nav{padding:10px 0;flex:1;overflow-y:auto}
+.nav a{display:block;padding:11px 24px;color:#e4eaf0;text-decoration:none;font-size:14px;cursor:pointer;
+       border-left:3px solid transparent}
+.nav a:hover{background:#33495f}
+.nav a.on{background:var(--side-hi);color:var(--hi);border-left-color:var(--hi)}
+.nav .sep{height:14px}
+.foot{padding:18px 24px 22px;font-size:11px}
+.foot a{color:#4ea6f5;text-decoration:none;margin-right:10px}
+.content{flex:1;min-width:0;padding:8px 8px 8px 0;overflow:auto}
+.panel{background:var(--page);min-height:100%;padding:22px 30px;box-shadow:0 0 3px rgba(0,0,0,.08)}
+h2{color:var(--blue);font-size:20px;margin:0 0 18px;font-weight:700}
+h3{color:var(--blue);font-size:14px;margin:22px 0 8px;font-weight:700}
+.sub{color:var(--muted);font-size:12px;margin:-8px 0 18px}
+/* ---------- 表单 ---------- */
+.row{display:flex;align-items:center;margin:11px 0;min-height:30px}
+.row>label{width:130px;flex:0 0 130px;text-align:right;padding-right:12px;color:#4a5560}
+.row .unit{margin-left:8px;color:var(--muted);font-size:12px}
+input[type=text],input[type=password],input[type=number],select,textarea{
+  width:224px;padding:5px 7px;border:1px solid var(--line);border-radius:2px;background:#fff;
+  color:var(--fg);font:13px "Microsoft YaHei","Segoe UI",sans-serif;outline:none}
+textarea{width:520px;height:66px;resize:vertical;font-family:Consolas,monospace}
+input:focus,select:focus,textarea:focus{border-color:var(--blue)}
+input:disabled,select:disabled{background:#f3f4f6;color:#9aa3ad}
+input[type=checkbox]{width:14px;height:14px;margin:0 6px 0 0;vertical-align:middle}
+.chk{display:inline-flex;align-items:center;min-width:180px;font-size:13px}
+.btn{min-width:96px;padding:8px 20px;color:#fff;font-size:14px;cursor:pointer;
+     border:1px solid var(--btn-edge);border-radius:3px;
+     background:linear-gradient(to bottom,var(--btn-a),var(--btn-b));box-shadow:0 1px 2px rgba(0,0,0,.15)}
+.btn:hover{filter:brightness(1.07)}
+.btn:active{filter:brightness(.94)}
+.btn.sm{min-width:0;padding:4px 12px;font-size:12px;
+        background:linear-gradient(#fff,#e6e9ec);color:#3a4652;border-color:#9aa3ad;box-shadow:none}
+.btnbar{margin:20px 0 0 130px;display:flex;gap:10px;flex-wrap:wrap}
+.note{color:var(--muted);font-size:12px;margin-left:8px}
+/* ---------- 系统信息表 ---------- */
+.info{border-top:1px solid var(--rowline);max-width:720px}
+.info .ir{display:flex;border-bottom:1px solid var(--rowline);padding:6px 0;align-items:center}
+.info .ir .k{width:100px;flex:0 0 100px;color:#4a5560;font-size:13px}
+.info .ir .v{color:#222;font-size:13px}
+.blue{color:var(--blue)}
+.green{color:#0b8f3a}
+.red{color:#d02626}
+/* ---------- GPIO 点阵 ---------- */
+.grid{display:grid;grid-template-columns:repeat(8,minmax(72px,1fr));gap:8px;max-width:820px;margin:10px 0 6px}
+.cell{text-align:center;padding:8px 2px;border:1px solid #f0f2f5;background:#fcfdfe;cursor:pointer;user-select:none}
+.cell:hover{border-color:#9fc3e0;background:#f4f9fd}
+.cell .nm{font-size:12px;color:#444}
+.dot{width:11px;height:11px;border-radius:50%;background:#3a3f45;display:inline-block;margin:6px 0 10px}
+.cell.on .dot{background:#e03a3a;box-shadow:0 0 0 3px #fbe3e3}
+.sw{height:16px;position:relative}
+.sw .bar{position:absolute;left:50%;transform:translateX(-50%);width:34px;height:2px;background:#e03a3a;top:8px}
+.sw .lever{position:absolute;left:calc(50% - 16px);width:22px;height:2px;background:#e03a3a;top:8px;
+           transform-origin:right center;transform:rotate(-26deg)}
+.cell.on .lever{transform:rotate(0deg)}
+.legend{color:var(--muted);font-size:12px;margin:6px 0 16px}
+.log{width:100%;max-width:820px;height:130px;overflow:auto;background:#f8fafc;border:1px solid #e3e8ee;
+     padding:8px 10px;font:12px/1.7 Consolas,monospace;color:#445}
+/* ---------- 分组框 / 双栏 ---------- */
+.cols{display:flex;gap:36px;flex-wrap:wrap}
+.col{min-width:330px;max-width:420px}
+fieldset{border:1px solid #d8dee5;padding:12px 16px 16px;margin:0 0 18px}
+legend{color:var(--muted);font-size:12px;padding:0 6px}
+.status-line{display:flex;align-items:center;gap:10px;margin-bottom:16px;color:var(--blue);font-size:13px}
+.badge{display:inline-block;padding:2px 10px;border-radius:10px;font-size:12px;background:#eef2f6;color:#5a6875}
+.badge.ok{background:#e3f6e9;color:#0b8f3a}
+.badge.err{background:#fdeaea;color:#c62828}
+/* ---------- 提示条 ---------- */
+#toast{position:fixed;right:24px;top:52px;min-width:220px;max-width:420px;padding:11px 16px;
+       border-radius:3px;background:#34495e;color:#fff;font-size:13px;box-shadow:0 4px 14px rgba(0,0,0,.22);
+       display:none;z-index:99}
+.page{display:none}
+.page.on{display:block}
+@media(max-width:900px){.slogan{display:none}.side{width:170px;flex-basis:170px}.grid{grid-template-columns:repeat(4,1fr)}}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">ESP32-S3 控制台</div>
+  <div class="slogan">MQTT / TCP / WebSocket / HTTP 统一协议 </div>
+  <div class="top-right">
+    <select id="lang" title="界面语言"><option>简体中文</option></select>
+    <button class="topbtn" id="btnReboot">重启</button>
+    <button class="topbtn" id="btnLogout">退出</button>
+  </div>
+</div>
+
+<div class="body">
+  <div class="side">
+    <div class="nav" id="nav">
+      <a data-p="sys" class="on">系统信息</a>
+      <a data-p="net">网络</a>
+      <a data-p="tcp">TCP Client</a>
+      <a data-p="mqtt">MQTT 设置</a>
+      <a data-p="gpio">GPIO 控制</a>
+      <a data-p="relayset">继电器设置</a>
+      <a data-p="wifi">WiFi</a>
+      <div class="sep"></div>
+      <a data-p="adv">高级功能</a>
+      <a data-p="pwd">密码</a>
+    </div>
+    <div class="foot">
+      <a href="#" id="lnkDoc">文档</a><a href="#" id="lnkState">状态</a><a href="#" id="lnkExit">退出</a>
+    </div>
+  </div>
+
+  <div class="content"><div class="panel">
+
+  <!-- ============ 系统信息 ============ -->
+  <div class="page on" id="p-sys">
+    <h2>系统信息</h2>
+    <div class="info" id="infoBox">
+      <div class="ir"><div class="k">设备名称</div><div class="v" id="sysName">-</div></div>
+      <div class="ir"><div class="k">型号</div><div class="v" id="sysModel">-</div></div>
+      <div class="ir"><div class="k">固件版本</div><div class="v" id="sysFw">-</div></div>
+      <div class="ir"><div class="k">设备ID</div><div class="v" id="sysDev">-</div></div>
+      <div class="ir"><div class="k">设备MAC</div><div class="v" id="sysMac">-</div></div>
+      <div class="ir"><div class="k">剩余内存</div><div class="v" id="sysHeap">-</div></div>
+      <div class="ir"><div class="k">运行时间</div><div class="v" id="sysUptime">-</div></div>
+      <div class="ir"><div class="k">当前IP</div><div class="v" id="sysIp">-</div></div>
+      <div class="ir"><div class="k">协议版本</div><div class="v" id="sysProto">-</div></div>
+      <div class="ir"><div class="k">继电器路数</div><div class="v" id="sysCh">-</div></div>
+      <div class="ir"><div class="k">通道状态</div><div class="v" id="sysLinks">-</div></div>
+      <div class="ir"><div class="k">断网重启</div><div class="v">
+        <input type="number" id="sysOffline" min="0" max="1440" style="width:70px"> 分钟
+        <button class="btn sm" id="btnSetOffline">设置</button>
+        <span class="note">0 = 关闭；连续离线超过阈值自动重启</span>
+      </div></div>
+    </div>
+    <div class="btnbar" style="margin-left:0">
+      <button class="btn" id="btnReboot2">重启设备</button>
+      <button class="btn" id="btnFactory">恢复出厂</button>
+    </div>
+  </div>
+
+  <!-- ============ 网络 ============ -->
+  <div class="page" id="p-net">
+    <h2>网络</h2>
+    <div class="sub">设置 STA 侧的 IP 获取方式与静态地址；AP 配网模式固定为 192.168.4.1</div>
+    <div class="row"><label>IP类型</label>
+      <select id="netMode"><option value="dhcp">动态(DHCP)</option><option value="static">静态</option></select>
+    </div>
+    <div class="row"><label>IP地址</label><input type="text" id="netAddr"></div>
+    <div class="row"><label>子网掩码</label><input type="text" id="netMask"></div>
+    <div class="row"><label>网关</label><input type="text" id="netGw"></div>
+    <div class="row"><label>DNS</label><input type="text" id="netDns"></div>
+    <div class="row"><label>IPv6</label><input type="text" id="netIpv6" disabled placeholder="预留（本工程仅 IPv4）"></div>
+    <div class="btnbar"><button class="btn" id="btnNetSave">保存</button></div>
+    <div class="note" style="margin:14px 0 0 130px">静态 IP 若 60 秒内无人成功登录，设备会自动回退 DHCP（防配错锁死）。</div>
+  </div>
+
+  <!-- ============ TCP Client ============ -->
+  <div class="page" id="p-tcp">
+    <h2>TCP Client</h2>
+    <div class="status-line">
+      <span>TCPA（统一协议）</span>
+      <span class="badge" id="tcpBadge">未连接</span>
+      <span class="note">设备作为客户端主动连接服务器，承载与其他通道相同的 JSON 协议</span>
+    </div>
+    <div class="cols"><div class="col">
+      <div class="row"><label>启用</label><label class="chk"><input type="checkbox" id="tcpEnabled">启用 TCP Client</label></div>
+      <div class="row"><label>工作模式</label><input type="text" value="JSON 协议 v2（\n 分帧）" disabled></div>
+      <div class="row"><label>服务器</label><input type="text" id="tcpHost" placeholder="192.168.1.10 或域名"></div>
+      <div class="row"><label>端口</label><input type="number" id="tcpPort" min="1" max="65535"></div>
+      <div class="row"><label>SSL</label><label class="chk"><input type="checkbox" id="tcpSsl" disabled>预留（未实现 TLS）</label></div>
+      <div class="row"><label>设备ID</label><input type="text" id="tcpClientId"></div>
+      <div class="row"><label>Keepalive</label><input type="number" id="tcpKeepalive" min="0" max="3600"><span class="unit">秒（0 关闭）</span></div>
+      <div class="row"><label>重连间隔</label><input type="number" id="tcpReconnect" min="1000" max="60000"><span class="unit">ms</span></div>
+      <div class="row"><label>主动上报</label><label class="chk"><input type="checkbox" id="tcpBroadcast">状态变化推送到服务器</label></div>
+      <div class="btnbar" style="margin-left:0"><button class="btn" id="btnTcpSave">保存</button></div>
+    </div><div class="col">
+      <h3>帧格式说明</h3>
+      <div class="note" style="margin-left:0;line-height:1.9">
+        下行（服务器 → 设备）：一行一条完整 JSON，以 <b>\n</b> 结尾。<br>
+        上行（设备 → 服务器）：ack / state / error / hello 同样按行发送。<br>
+        连接建立时设备先发送一条 hello（能力集、路数、固件版本）。<br>
+        空闲时发送 <code>: ping</code> 注释行保活，设备侧会忽略非 JSON 行。
+      </div>
+      <h3>命令示例</h3>
+      <div class="log" style="height:96px">{"v":2,"type":"cmd","id":"tcp-1","action":"set","targets":[{"ch":1,"value":"on"}]}</div>
+    </div></div>
+  </div>
+
+  <!-- ============ MQTT 设置 ============ -->
+  <div class="page" id="p-mqtt">
+    <h2>MQTT 设置</h2>
+    <div class="status-line"><span>TCP 通道 A · 工作模式 MQTT</span><span class="badge" id="mqBadge">未启用</span></div>
+    <div class="cols"><div class="col">
+      <div class="row"><label>启用</label><label class="chk"><input type="checkbox" id="mqEnabled">启用 MQTT</label></div>
+      <div class="row"><label>协议</label><select id="mqScheme"><option value="mqtt://">mqtt://</option><option value="mqtts://">mqtts://</option></select></div>
+      <div class="row"><label>服务器</label><input type="text" id="mqHost" placeholder="192.168.1.10"></div>
+      <div class="row"><label>端口</label><input type="number" id="mqPort" min="1" max="65535"></div>
+      <div class="row"><label>用户名</label><input type="text" id="mqUser"></div>
+      <div class="row"><label>密码</label><input type="password" id="mqPass"></div>
+      <div class="row"><label>QOS</label><select id="mqQos"><option>0</option><option>1</option><option>2</option></select></div>
+      <div class="row"><label>订阅Topic</label><input type="text" id="mqCmdTopic"></div>
+      <div class="row"><label>发布Topic</label><input type="text" id="mqStateTopic"></div>
+      <div class="row"><label>遗嘱/保留</label><label class="chk"><input type="checkbox" id="mqRetain">retain 保留消息</label></div>
+      <div class="row"><label>结果广播</label><label class="chk"><input type="checkbox" id="mqBroadcast">广播其他通道命令结果</label></div>
+      <div class="btnbar" style="margin-left:0"><button class="btn" id="btnMqSave">保存</button></div>
+    </div><div class="col">
+      </div>
+    </div></div>
+  </div>
+
+  <!-- ============ GPIO 控制 ============ -->
+  <div class="page" id="p-gpio">
+    <h2>GPIO 控制</h2>
+    <div class="status-line">
+      <label class="chk"><input type="checkbox" id="gpioAuto" checked>刷新状态（SSE 实时）</label>
+      <!-- <span class="note">点击继电器图形切换，命令统一走 v2 协议</span> -->
+    </div>
+    <fieldset><legend>输出显示</legend>
+      <div class="grid" id="gpioGrid"></div>
+      <div class="legend">X1..X8 对应配置中的 GPIO 引脚；红色为闭合(on)，深灰为断开(off)。</div>
+      <div class="btnbar" style="margin-left:0">
+        <button class="btn sm" id="btnAllOn">全开</button>
+        <button class="btn sm" id="btnAllOff">全关</button>
+        <button class="btn sm" id="btnRefresh">刷新状态</button>
+      </div>
+    </fieldset>
+    <h3>协议命令</h3>
+    <div class="row" style="align-items:flex-start"><label>JSON</label>
+      <textarea id="cmdText">{"v":2,"type":"cmd","id":"web-1","action":"set","targets":[{"ch":1,"value":"toggle"}]}</textarea>
+    </div>
+    <div class="btnbar"><button class="btn" id="btnCmdSend">发送命令</button></div>
+    <h3>响应日志</h3>
+    <div class="log" id="gpioLog"></div>
+  </div>
+
+  <!-- ============ 继电器设置 ============ -->
+  <div class="page" id="p-relayset">
+    <h2>继电器设置</h2>
+    <div class="row"><label>路数</label><input type="number" id="rsCount" min="1" max="8"></div>
+    <div class="row"><label>GPIO 引脚</label><input type="text" id="rsGpios" placeholder="4,5,6,7,15,16,17,18"></div>
+    <div class="row"><label>上电恢复</label><select id="rsRestore"><option value="last">last（恢复上次状态）</option><option value="off">off（全部断开）</option></select></div>
+    <div class="row"><label>最小动作间隔</label><input type="number" id="rsInterval" min="0"><span class="unit">ms</span></div>
+    <div class="row"><label>状态主动上报</label><label class="chk"><input type="checkbox" id="rsReport">状态变化时广播</label></div>
+    <div class="row"><label>低电平有效</label><label class="chk"><input type="checkbox" id="rsActiveLow">active_low（反向逻辑）</label></div>
+    <div class="row"><label>互锁组</label><input type="text" id="rsInterlock" placeholder="1,2;3,4"></div>
+    <div class="btnbar"><button class="btn" id="btnRsSave">保存</button></div>
+    <div class="note" style="margin:14px 0 0 130px">修改引脚/路数会立即重新初始化 GPIO 并强制全路重写，无需重启。</div>
+  </div>
+
+  <!-- ============ WiFi ============ -->
+  <div class="page" id="p-wifi">
+    <h2>WiFi</h2>
+    <div class="row"><label>模式</label><select id="wfMode"><option value="sta">STA（连接路由器）</option><option value="ap">AP(热点)</option></select></div>
+    <div class="row"><label>SSID</label><input type="text" id="wfSsid"><button class="btn sm" id="btnWfScan">搜索</button></div>
+    <div class="row"><label>密码</label><input type="password" id="wfPass"></div>
+    <div class="row"><label>加密</label><input type="text" value="AUTO（WPA2-PSK / 开放）" disabled></div>
+    <div class="row"><label>连接模式</label><input type="text" id="wfConnMode" disabled></div>
+    <div class="row"><label>信号</label><span class="blue" id="wfSignal">-</span></div>
+    <div class="row" style="align-items:flex-start"><label>扫描结果</label>
+      <select id="wfScanList" size="5" style="height:96px"><option>点击「搜索」获取附近热点</option></select>
+    </div>
+    <div class="btnbar"><button class="btn" id="btnWfSave">保存</button></div>
+    <div class="note" style="margin:14px 0 0 130px">AP 模式使用开放热点 ESP32S3-Relay-XXXX / 192.168.4.1；保存 STA 凭据后设备会自动切网。</div>
+  </div>
+
+  <!-- ============ 高级功能 ============ -->
+  <div class="page" id="p-adv">
+    <h2>高级功能</h2>
+    <!-- <fieldset style="max-width:720px"><legend>本工程已实现</legend> -->
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" id="advToken">用户配置（数据面要求登录 token）</label><span class="note">http.require_token</span></div>
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" id="advWeb" checked disabled>web（HTTP 控制台，本版本始终启用）</label><span class="note">http.enabled · 开关预留</span></div>
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" id="advReport">状态变化主动上报</label><span class="note">relay.report_change</span></div>
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" id="advTcpBroadcast">TCP Client 推送上报</label><span class="note">protocols.tcp.always_broadcast</span></div>
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" id="advWs">WebSocket 服务端</label><span class="note">protocols.ws.enabled</span></div>
+    <!-- </fieldset> -->
+    <fieldset style="max-width:720px"><legend>预留（本工程未实现，不可勾选）</legend>
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" disabled>NTP 时间同步</label><span class="note">需接入 SNTP 组件</span></div>
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" disabled>自设波特率 / 串口</label><span class="note">本工程无 UART 透传</span></div>
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" disabled>TCP-A &lt;-&gt; TCP-B 转发</label><span class="note">需双通道桥接任务</span></div>
+      <div class="row" style="margin-left:0"><label class="chk"><input type="checkbox" disabled>Modbus 主动轮询</label><span class="note">需 Modbus 协议栈</span></div>
+    </fieldset>
+    <div class="btnbar" style="margin-left:0"><button class="btn" id="btnAdvSave">保存</button></div>
+    <div class="note" style="margin:12px 0 0 0">WebSocket 服务端与 HTTP 端点的开关变更需重启设备后生效；用户配置、状态上报、TCP 推送为即时生效。</div>
+  </div>
+
+  <!-- ============ 密码 ============ -->
+  <div class="page" id="p-pwd">
+    <h2>密码</h2>
+    <div class="row"><label>原密码</label><input type="password" id="pwOld"></div>
+    <div class="row"><label>新密码</label><input type="password" id="pwNew"></div>
+    <div class="row"><label>确认新密码</label><input type="password" id="pwNew2"></div>
+    <div class="btnbar"><button class="btn" id="btnPwSave">保存</button></div>
+    <div class="note" style="margin:14px 0 0 130px">新密码长度 6..63；修改成功后所有会话失效，需要重新登录。</div>
+  </div>
+
+  </div></div>
+</div>
+<div id="toast"></div>
+
+<script>
+/* ==================== ① 工具函数 ==================== */
+var CFG = {}, ST = {}, CHSTATE = {};
+var CMD_PATH = '/api/relay', STATE_PATH = '/api/state', EVENTS_PATH = '/api/events';
+var toastTimer = null;
+function $(s){ return document.querySelector(s); }
+function val(id){ var e = document.getElementById(id); return e ? e.value : ''; }
+function checked(id){ var e = document.getElementById(id); return !!(e && e.checked); }
+function setVal(id,v){ var e = document.getElementById(id); if(e) e.value = (v===undefined||v===null)?'':v; }
+function setChk(id,v){ var e = document.getElementById(id); if(e) e.checked = !!v; }
+function toast(msg, ok){
+  var t = $('#toast'); t.textContent = msg; t.style.display = 'block';
+  t.style.background = ok === false ? '#c0392b' : '#34495e';
+  if(toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(function(){ t.style.display = 'none'; }, 3200);
+}
+function log(s){
+  var e = $('#gpioLog'); if(!e) return;
+  var d = new Date();
+  e.innerHTML += '[' + d.toLocaleTimeString() + '] ' + String(s).replace(/</g,'&lt;') + '<br>';
+  e.scrollTop = e.scrollHeight;
+}
+async function api(path, method, body){
+  var opt = { method: method || 'GET', headers: {} };
+  if(body !== undefined){ opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  var r = await fetch(path, opt);
+  if(r.status === 401){ location.href = '/login'; throw new Error('unauthorized'); }
+  return await r.json();
+}
+async function savePatch(patch, hint){
+  try{
+    var j = await api('/api/config','POST',patch);
+    if(!j.ok){ toast(j.message || '保存失败', false); return; }
+    var extra = j.network_reconfigure ? '，网络正在重配' : (j.restart_http_required ? '，HTTP/WS 端点需重启生效' : '');
+    toast((hint || '保存成功') + extra);
+    await loadConfig();
+    refreshStatus();
+  }catch(e){ toast('请求失败：' + e.message, false); }
+}
+/* 密码脱敏占位符：为 ******** 时从补丁中剔除，保持 NVS 原值 */
+function secret(v){ return v === '********' ? undefined : v; }
+function put(o,k,v){ if(v !== undefined) o[k] = v; }
+function fmtUptime(s){
+  s = Math.floor(Number(s)||0);
+  var d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60), x = s%60;
+  function p(n){ return (n<10?'0':'') + n; }
+  return d + ' days ' + p(h) + ':' + p(m) + ':' + p(x);
+}
+
+/* ==================== ② 配置回填 / 状态刷新 ==================== */
+async function loadConfig(){
+  try{
+    CFG = await api('/api/config');
+    var ip = CFG.ip || {}, st = ip.static || {}, p = CFG.protocols || {};
+    var mq = p.mqtt || {}, ws = p.ws || {}, hp = p.http || {}, tcp = p.tcp || {};
+    var w = CFG.wifi || {}, rl = CFG.relay || {}, sy = CFG.system || {};
+    CMD_PATH = hp.cmd_path || CMD_PATH;
+    STATE_PATH = hp.state_path || STATE_PATH;
+    EVENTS_PATH = hp.events_path || EVENTS_PATH;
+
+    setVal('netMode', ip.mode); setVal('netAddr', st.addr); setVal('netMask', st.mask);
+    setVal('netGw', st.gw); setVal('netDns', st.dns);
+
+    setChk('tcpEnabled', tcp.enabled); setVal('tcpHost', tcp.host); setVal('tcpPort', tcp.port);
+    setVal('tcpClientId', tcp.client_id); setVal('tcpKeepalive', tcp.keepalive_s);
+    setVal('tcpReconnect', tcp.reconnect_ms); setChk('tcpBroadcast', tcp.always_broadcast);
+    var m = /^(mqtts?):\/\/([^:/]+):?(\d+)?/.exec(mq.uri || '');
+    setVal('mqScheme', m ? m[1] + '://' : 'mqtt://');
+    setVal('mqHost', m ? m[2] : ''); setVal('mqPort', m && m[3] ? m[3] : 1883);
+    setChk('mqEnabled', mq.enabled); setVal('mqUser', mq.user); setVal('mqPass', mq.password);
+    setVal('mqQos', String(mq.qos)); setVal('mqCmdTopic', mq.cmd_topic); setVal('mqStateTopic', mq.state_topic);
+    setChk('mqRetain', mq.retain); setChk('mqBroadcast', mq.always_broadcast);
+    $('#mqBadge').textContent = mq.enabled ? '已启用' : '未启用';
+    $('#mqBadge').className = 'badge' + (mq.enabled ? ' ok' : '');
+
+    setVal('rsCount', rl.count); setVal('rsGpios', (rl.gpios || []).slice(0, rl.count || 8).join(','));
+    setVal('rsRestore', rl.restore); setVal('rsInterval', rl.min_interval_ms);
+    setChk('rsReport', rl.report_change); setChk('rsActiveLow', rl.active_low);
+    setVal('rsInterlock', (rl.interlock || []).map(function(x){ return x.join(','); }).join(';'));
+
+    setVal('wfSsid', w.ssid); setVal('wfPass', w.password);
+    setVal('wfMode', w.ssid ? 'sta' : 'ap');
+    setVal('wfConnMode', ip.mode === 'static' ? '静态 IP（见「网络」页）' : 'DHCP 自动获取');
+    setVal('sysOffline', sy.offline_reboot_min || 0);
+
+    setChk('advToken', hp.require_token); setChk('advWeb', true);
+    setChk('advReport', rl.report_change); setChk('advTcpBroadcast', tcp.always_broadcast);
+    setChk('advWs', ws.enabled);
+    renderGrid(rl.count || 8);
+  }catch(e){ toast('配置读取失败：' + e.message, false); }
+}
+async function refreshStatus(){
+  try{
+    ST = await api('/api/status');
+    setVal('sysName', ST.name); setVal('sysModel', ST.model); setVal('sysFw', ST.fw);
+    setVal('sysDev', ST.dev); setVal('sysMac', ST.mac);
+    document.getElementById('sysHeap').textContent = Math.round((ST.free_heap||0)/1024) + 'kb';
+    document.getElementById('sysUptime').textContent = fmtUptime(ST.uptime_s);
+    document.getElementById('sysIp').textContent = ST.ip || '-';
+    document.getElementById('sysProto').textContent = 'v' + ST.proto;
+    document.getElementById('sysCh').textContent = ST.channels;
+    $('#sysLinks').innerHTML =
+      '<span class="' + (ST.http?'green':'red') + '">HTTP</span> · ' +
+      '<span class="' + (ST.ws?'green':'red') + '">WS</span> · ' +
+      '<span class="' + (ST.mqtt?'green':'red') + '">MQTT</span> · ' +
+      '<span class="' + (ST.tcp_connected?'green':'red') + '">TCP</span>';
+    var b = $('#tcpBadge');
+    b.textContent = ST.tcp_connected ? '连接成功' : (ST.tcp ? '未连接' : '未启用');
+    b.className = 'badge ' + (ST.tcp_connected ? 'ok' : (ST.tcp ? 'err' : ''));
+    document.getElementById('wfSignal').textContent = ST.ap_mode ? 'AP 热点模式' :
+      (ST.rssi ? (ST.rssi + ' dBm (' + (ST.rssi > -60 ? '强' : ST.rssi > -75 ? '中' : '弱') + ')') : '-');
+  }catch(e){ /* 状态刷新失败不打断页面 */ }
+}
+
+/* ==================== ③ 页面路由 ==================== */
+function goto(p){
+  var pages = document.querySelectorAll('.page');
+  for(var i=0;i<pages.length;i++) pages[i].classList.remove('on');
+  var el = document.getElementById('p-' + p); if(el) el.classList.add('on');
+  var links = document.querySelectorAll('.nav a');
+  for(var j=0;j<links.length;j++) links[j].classList.toggle('on', links[j].getAttribute('data-p') === p);
+  if(p === 'sys' || p === 'wifi' || p === 'tcp') refreshStatus();
+  if(p === 'gpio') refreshChannels();
+}
+
+/* ==================== ④ 各页保存 ==================== */
+function bind(id, fn){ var e = document.getElementById(id); if(e) e.addEventListener('click', fn); }
+bind('btnNetSave', function(){
+  savePatch({ ip: { mode: val('netMode'), static: { addr: val('netAddr'), gw: val('netGw'),
+             mask: val('netMask'), dns: val('netDns') } } }, '网络配置已保存');
+});
+bind('btnTcpSave', function(){
+  savePatch({ protocols: { tcp: { enabled: checked('tcpEnabled'), host: val('tcpHost'),
+      port: Number(val('tcpPort')), client_id: val('tcpClientId'), keepalive_s: Number(val('tcpKeepalive')),
+      reconnect_ms: Number(val('tcpReconnect')), always_broadcast: checked('tcpBroadcast') } } }, 'TCP Client 配置已保存');
+});
+bind('btnMqSave', function(){
+  var o = { enabled: checked('mqEnabled'), uri: val('mqScheme') + val('mqHost') + ':' + val('mqPort'),
+            user: val('mqUser'), qos: Number(val('mqQos')), cmd_topic: val('mqCmdTopic'),
+            state_topic: val('mqStateTopic'), retain: checked('mqRetain'),
+            always_broadcast: checked('mqBroadcast') };
+  put(o, 'password', secret(val('mqPass')));
+  savePatch({ protocols: { mqtt: o } }, 'MQTT 配置已保存');
+});
+bind('btnRsSave', function(){
+  var gpios = val('rsGpios').split(/[,，\s]+/).filter(function(x){ return x !== ''; }).map(Number);
+  var groups = [];
+  val('rsInterlock').split(/[;；]+/).forEach(function(s){
+    var a = s.split(/[,，]+/).map(Number).filter(function(n){ return !isNaN(n); });
+    if(a.length >= 2) groups.push([a[0], a[1]]);
+  });
+  savePatch({ relay: { count: Number(val('rsCount')), gpios: gpios, restore: val('rsRestore'),
+      min_interval_ms: Number(val('rsInterval')), report_change: checked('rsReport'),
+      active_low: checked('rsActiveLow'), interlock: groups } }, '继电器配置已保存');
+});
+bind('btnWfSave', function(){
+  var o = { hostname: (CFG.wifi && CFG.wifi.hostname) || 'relay-s3',
+            ssid: val('wfMode') === 'ap' ? '' : val('wfSsid') };
+  put(o, 'password', secret(val('wfPass')));
+  savePatch({ wifi: o }, 'WiFi 配置已保存');
+});
+bind('btnAdvSave', function(){
+  savePatch({ protocols: { http: { require_token: checked('advToken') },
+                           ws:   { enabled: checked('advWs') },
+                           tcp:  { always_broadcast: checked('advTcpBroadcast') } },
+              relay: { report_change: checked('advReport') } }, '功能开关已保存');
+});
+bind('btnSetOffline', function(){
+  savePatch({ system: { offline_reboot_min: Number(val('sysOffline')) } }, '断网重启阈值已保存');
+});
+bind('btnReboot', reboot); bind('btnReboot2', reboot);
+function reboot(){
+  if(!confirm('确定要重启设备吗？')) return;
+  api('/api/reboot','POST',{}).then(function(j){ toast(j.message || '正在重启'); })
+    .catch(function(e){ toast('请求失败：' + e.message, false); });
+}
+function logout(){ api('/api/logout','POST',{}).then(function(){ location.href='/login'; }); }
+bind('btnLogout', logout); bind('lnkExit', function(e){ e.preventDefault(); logout(); });
+bind('lnkDoc', function(e){ e.preventDefault(); toast('接口说明见工程 README.md'); });
+bind('lnkState', function(e){ e.preventDefault(); goto('sys'); });
+bind('btnFactory', function(){
+  if(!confirm('恢复出厂将清空 WiFi / 认证 / 全部协议配置并重启，确定继续？')) return;
+  api('/api/config/reset','POST',{}).then(function(j){ toast(j.message || '已恢复出厂'); })
+    .catch(function(e){ toast('请求失败：' + e.message, false); });
+});
+bind('btnPwSave', async function(){
+  if(val('pwNew') !== val('pwNew2')){ toast('两次输入的新密码不一致', false); return; }
+  try{
+    var j = await api('/api/password','POST',{ old: val('pwOld'), 'new': val('pwNew') });
+    if(!j.ok){ toast(j.message || '修改失败', false); return; }
+    toast('密码已更新，正在跳转登录…');
+    setTimeout(function(){ location.href='/login'; }, 1200);
+  }catch(e){ toast('请求失败：' + e.message, false); }
+});
+bind('btnWfScan', async function(){
+  var sel = $('#wfScanList'); sel.innerHTML = '<option>扫描中…</option>';
+  try{
+    var j = await api('/api/wifi/scan');
+    var aps = j.aps || []; sel.innerHTML = '';
+    if(!aps.length) sel.innerHTML = '<option>未发现热点</option>';
+    aps.forEach(function(a){
+      var o = document.createElement('option');
+      o.value = a.ssid; o.textContent = (a.ssid || '(隐藏)') + '  ' + a.rssi + 'dBm';
+      sel.appendChild(o);
+    });
+    toast('扫描到 ' + aps.length + ' 个热点');
+  }catch(e){ sel.innerHTML = '<option>扫描失败</option>'; toast('扫描失败：' + e.message, false); }
+});
+$('#wfScanList').addEventListener('click', function(){ if(this.value) setVal('wfSsid', this.value); });
+
+/* ==================== ⑤ 统一协议命令与 GPIO 渲染 ==================== */
+function renderGrid(n){
+  var g = $('#gpioGrid'); if(!g) return;
+  g.innerHTML = '';
+  for(var i=1;i<=n;i++){
+    var d = document.createElement('div');
+    d.className = 'cell'; d.id = 'cell-' + i; d.setAttribute('data-ch', i);
+    d.innerHTML = '<div class="nm">X' + i + '</div><span class="dot"></span>' +
+                  '<div class="sw"><span class="bar"></span><span class="lever"></span></div>';
+    d.addEventListener('click', function(){
+      var ch = Number(this.getAttribute('data-ch'));
+      var next = CHSTATE[ch] === 'on' ? 'off' : 'on';
+      sendTargets([{ ch: ch, value: next }]);
+    });
+    g.appendChild(d);
+  }
+}
+function renderChannels(arr){
+  if(!arr || !arr.length) return;
+  arr.forEach(function(p){
+    CHSTATE[p.ch] = p.value;
+    var c = document.getElementById('cell-' + p.ch);
+    if(c) c.classList.toggle('on', p.value === 'on');
+  });
+}
+function cmdId(){ return 'web-' + Math.random().toString(16).slice(2, 10); }
+async function submitCmd(cmd){
+  try{
+    var j = await api(CMD_PATH, 'POST', cmd);
+    log(JSON.stringify(j));
+    if(j.channels) renderChannels(j.channels);
+    if(j.type === 'error') toast('命令错误 ' + j.code + '：' + (j.hint || j.message), false);
+    return j;
+  }catch(e){ log('ERROR ' + e.message); toast('命令发送失败：' + e.message, false); }
+}
+function sendTargets(targets){
+  return submitCmd({ v:2, type:'cmd', id:cmdId(), action:'set', ack_mode:'final', targets:targets });
+}
+async function refreshChannels(){
+  try{
+    var j = await api(STATE_PATH);
+    renderChannels(j.channels);
+    log('snapshot rev=' + j.rev + ' event=' + j.event);
+  }catch(e){ log('snapshot 失败 ' + e.message); }
+}
+bind('btnAllOn', function(){
+  var t = []; for(var i=1;i<=(CFG.relay && CFG.relay.count || 8);i++) t.push({ ch:i, value:'on' });
+  sendTargets(t);
+});
+bind('btnAllOff', function(){
+  var t = []; for(var i=1;i<=(CFG.relay && CFG.relay.count || 8);i++) t.push({ ch:i, value:'off' });
+  sendTargets(t);
+});
+bind('btnRefresh', refreshChannels);
+bind('btnCmdSend', function(){
+  try{ submitCmd(JSON.parse(val('cmdText'))); }
+  catch(e){ toast('JSON 语法错误：' + e.message, false); }
+});
+
+/* ==================== ⑥ SSE 实时通道 ==================== */
+function initSSE(){
+  try{
+    var es = new EventSource(EVENTS_PATH);
+    es.onmessage = function(ev){
+      var j; try{ j = JSON.parse(ev.data); }catch(e){ return; }
+      if(j.type === 'state' && j.channels && checked('gpioAuto')) renderChannels(j.channels);
+      if(j.type === 'hello') log('hello capabilities=' + (j.capabilities || []).join(','));
+      if(j.type === 'error') log('error ' + j.code + ': ' + j.message);
+    };
+    es.onerror = function(){ /* EventSource 自动重连 */ };
+  }catch(e){ log('SSE 不可用：' + e.message); }
+}
+
+/* ==================== ⑦ 事件绑定与启动 ==================== */
+document.getElementById('nav').addEventListener('click', function(e){
+  var a = e.target.closest('a[data-p]'); if(a) goto(a.getAttribute('data-p'));
+});
+(async function init(){
+  await loadConfig();
+  await refreshStatus();
+  await refreshChannels();
+  initSSE();
+  setInterval(function(){ if($('#p-sys').classList.contains('on')) refreshStatus(); }, 5000);
+})();
+</script>
+</body>
+</html>

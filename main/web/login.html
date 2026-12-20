@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<!--
+  登录页 · 由 main/CMakeLists.txt 的 EMBED_TXTFILES 内嵌进固件
+  后端对应：GET /login（页面）、POST /api/login（签发 HttpOnly SID Cookie）
+  首次登录默认 admin / admin123，成功后控制台会提示修改密码
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · ESP32-S3 继电器控制台</title>
+<style>
+  :root{--bg:#f2f5fa;--card:#fff;--fg:#1c2434;--mut:#7a869c;--line:#e3e9f2;--brand:#2563eb}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+       background:var(--bg);color:var(--fg);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  .box{width:min(380px,92vw);background:var(--card);border:1px solid var(--line);border-radius:16px;
+       padding:30px;box-shadow:0 8px 30px rgba(30,50,90,.09)}
+  h1{font-size:19px;margin:0 0 6px}
+  .sub{font-size:12px;color:var(--mut);margin-bottom:22px}
+  label{display:block;font-size:12px;color:var(--mut);margin:14px 0 6px}
+  input{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:9px;
+        font-size:14px;background:#fbfcfe;color:var(--fg)}
+  input:focus{outline:none;border-color:var(--brand)}
+  button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:9px;background:var(--brand);
+         color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+  button:hover{background:#1d4ed8}
+  .msg{margin-top:14px;font-size:12px;color:#c0392b;min-height:18px}
+  .hint{margin-top:16px;font-size:11px;color:var(--mut);line-height:1.6}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>ESP32-S3 继电器控制台</h1>
+  <div class="sub">MQTT · WebSocket · HTTP 统一协议 v2</div>
+
+  <form id="loginForm">
+    <label>账号</label><input id="user" autocomplete="username" value="admin">
+    <label>密码</label><input id="pass" type="password" autocomplete="current-password">
+    <button type="submit">登录</button>
+  </form>
+
+  <form id="pwdForm" class="hide">
+    <div class="sub" style="margin:0 0 10px;color:#b45309">首次登录，请先修改默认密码</div>
+    <label>原密码</label><input id="oldp" type="password">
+    <label>新密码（至少 6 位）</label><input id="newp" type="password">
+    <button type="submit">修改密码</button>
+  </form>
+
+  <div class="msg" id="msg"></div>
+  <div class="hint">登录后可在控制台配置 WiFi、静态/动态 IP、MQTT 主题、WS 与 HTTP 端点。</div>
+</div>
+<script>
+/* 登录流程：提交凭据 → 成功后按 must_change 提示改密 → 跳转控制台 */
+var msg = document.getElementById('msg');
+function show(t){ msg.textContent = t; }
+document.getElementById('loginForm').onsubmit = async function(e){
+  e.preventDefault(); show('');
+  try{
+    var r = await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({user:document.getElementById('user').value,pass:document.getElementById('pass').value})});
+    var j = await r.json();
+    if(!j.ok){ show('登录失败：' + (j.message || '请检查账号密码')); return; }
+    if(j.must_change){ this.classList.add('hide'); document.getElementById('pwdForm').classList.remove('hide'); return; }
+    location.href='/';
+  }catch(err){ show('请求失败：' + err.message); }
+};
+document.getElementById('pwdForm').onsubmit = async function(e){
+  e.preventDefault(); show('');
+  try{
+    var r = await fetch('/api/password',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({old:document.getElementById('oldp').value,new:document.getElementById('newp').value})});
+    var j = await r.json();
+    if(!j.ok){ show(j.message || '修改失败'); return; }
+    show('密码已更新，正在跳转登录…');
+    await fetch('/api/logout',{method:'POST'});
+    setTimeout(function(){ location.href='/login'; }, 800);
+  }catch(err){ show('请求失败：' + err.message); }
+};
+</script>
+</body>
+</html>
