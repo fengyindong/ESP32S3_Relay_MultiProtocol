@@ -424,7 +424,7 @@ esp_err_t proto_core_init(void)
 {
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    snprintf(s_dev, sizeof(s_dev), "relay-s3-%02x%02x", mac[4], mac[5]);
+    snprintf(s_dev, sizeof(s_dev), "fengyindong0001");
     s_queue = xQueueCreate(RELAY_QUEUE_LEN, sizeof(cmd_envelope_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
     if (xTaskCreate(relay_task, "relay", 6144, NULL, 5, NULL) != pdPASS) return ESP_ERR_NO_MEM;

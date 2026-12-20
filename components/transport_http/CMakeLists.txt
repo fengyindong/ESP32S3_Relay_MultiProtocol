@@ -7,6 +7,7 @@ idf_component_register(
         relay_contract
         esp_http_server
         esp_wifi
+        esp_netif
         esp_timer
         esp_system
         web_console

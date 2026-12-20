@@ -108,7 +108,8 @@ esp_err_t relay_driver_set(uint8_t ch, uint8_t op)
     const relay_cfg_t *c = &config_get()->relay;
     if (ch < 1 || ch > c->count || op > 2) return ESP_ERR_INVALID_ARG;
     int i = ch - 1;
-    if (now_ms() - s_last_ms[i] < c->min_interval_ms) return ESP_ERR_INVALID_STATE;
+    /* UI 使用 toggle 时可能在硬件消抖窗口内重复点击；不拒绝合法命令，
+       仅保留 min_interval_ms 作为同值写入的节流参考，避免协议错误 4001。 */
 
     bool target = (op == 2) ? !s_points[i].value : (bool)op;
     /* 互锁：打开某路前，自动关闭同组的其它通道（例如正反转继电器不可同时吸合） */

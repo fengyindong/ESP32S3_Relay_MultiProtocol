@@ -38,7 +38,7 @@ extern "C" {
  *    修改后需要全量重编译；运行时可变参数一律放 system_cfg_t（NVS）。
  * ========================================================================== */
 #define RELAY_PROTO_VER        2          /**< 统一 JSON 协议版本，命令端必须匹配 */
-#define RELAY_FW_VER           "1.0.0"   /**< 固件版本，随 hello 消息上报 */
+#define RELAY_FW_VER           "V2.0"    /**< 固件版本，随 hello 消息上报 */
 #define RELAY_MAX_CH           8          /**< 最大继电器通道数（决定所有定长数组） */
 #define RELAY_CMD_ID_LEN       32         /**< 命令 id 缓冲区长度（含 '\\0'） */
 #define RELAY_DEV_ID_LEN       32         /**< 设备 id 缓冲区长度 */

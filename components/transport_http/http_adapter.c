@@ -26,6 +26,7 @@
 #include "esp_system.h"
 #include "esp_mac.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -272,8 +273,14 @@ static esp_err_t wifi_scan_handler(httpd_req_t *req)
     cJSON *r = cJSON_CreateObject();
     cJSON *list = cJSON_AddArrayToObject(r, "aps");
     uint16_t n = 0;
-    if (esp_wifi_scan_start(NULL, true) == ESP_OK) {
-        esp_wifi_scan_get_ap_num(&n);
+    wifi_mode_t old_mode = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&old_mode);
+    bool restore_mode = old_mode == WIFI_MODE_AP;
+    esp_err_t scan_err = ESP_OK;
+    if (restore_mode) scan_err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (scan_err == ESP_OK) scan_err = esp_wifi_scan_start(NULL, true);
+    if (restore_mode) esp_wifi_set_mode(old_mode);
+    if (scan_err == ESP_OK && esp_wifi_scan_get_ap_num(&n) == ESP_OK) {
         if (n > 20) n = 20;
         wifi_ap_record_t *rec = calloc(n ? n : 1, sizeof(wifi_ap_record_t));
         if (rec) {
@@ -293,6 +300,50 @@ static esp_err_t wifi_scan_handler(httpd_req_t *req)
     return send_json(req, 200, dump_and_delete(r));
 }
 
+/* legacy scan implementation removed */
+#if 0
+    /* 异步扫描后轮询完成；不让 httpd handler 阻塞数秒，也不沿用旧扫描缓存。 */
+    esp_err_t scan_err = esp_wifi_scan_start(NULL, false);
+    if (scan_err == ESP_OK) {
+        wifi_scan_status_t scan_status = WIFI_SCAN_RUNNING;
+        for (int i = 0; i < 40 && scan_status == WIFI_SCAN_RUNNING; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_wifi_scan_get להש;
+            esp_wifi_scan_get_ap_num(&n);
+            if (n > 0) scan_status = WIFI_SCAN_DONE;
+        }
+        if (scan_status == WIFI_SCAN_DONE) {
+        if (n > 20) n = 20;
+        wifi_ap_record_t *rec = calloc(n ? n : 1, sizeof(wifi_ap_record_t));
+        if (rec) {
+            uint16_t got = n;
+            if (esp_wifi_scan_get_ap_records(&got, rec) == ESP_OK) {
+                for (int i = 0; i < got; i++) {
+                    cJSON *o = cJSON_CreateObject();
+                    cJSON_AddStringToObject(o, "ssid", (const char *)rec[i].ssid);
+                    cJSON_AddNumberToObject(o, "rssi", rec[i].rssi);
+                    cJSON_AddNumberToObject(o, "auth", rec[i].authmode);
+                    cJSON_AddItemToArray(list, o);
+                }
+            }
+            free(rec);
+        }
+        } else {
+            /* 取结果接口可在扫描完成时成功但 AP 数量为 0；返回可读状态。 */
+            wifi_ap_record_t probe[1]; uint16_t got = 1;
+            if (esp_wifi_scan_get_ap_records(&got, probe) == ESP_OK && got > 0) {
+                cJSON *o = cJSON_CreateObject();
+                cJSON_AddStringToObject(o, "ssid", (const char *)probe[0].ssid);
+                cJSON_AddNumberToObject(o, "rssi", probe[0].rssi);
+                cJSON_AddNumberToObject(o, "auth", probe[0].authmode);
+                cJSON_AddItemToArray(list, o);
+            }
+        }
+    }
+    return send_json(req, 200, dump_and_delete(r));
+#endif
+
+
 /**
  * @brief 设备运行信息：IP / dev / AP 模式 / RSSI / 运行时长 / 空闲堆 / 各通道启用状态。
  */
@@ -302,6 +353,20 @@ static esp_err_t status_handler(httpd_req_t *req)
     cJSON *r = cJSON_CreateObject();
     char ip[16]; net_manager_ip(ip, sizeof(ip));
     cJSON_AddStringToObject(r, "ip", ip);
+    esp_netif_ip_info_t ip_info = {0};
+    if (net_manager_get_ip_info(&ip_info) == ESP_OK) {
+        char gw[16], mask[16];
+        snprintf(gw, sizeof(gw), IPSTR, IP2STR(&ip_info.gw));
+        snprintf(mask, sizeof(mask), IPSTR, IP2STR(&ip_info.netmask));
+        cJSON_AddStringToObject(r, "gateway", gw);
+        cJSON_AddStringToObject(r, "netmask", mask);
+        esp_netif_dns_info_t dns = {0};
+        if (net_manager_get_dns_info(&dns) == ESP_OK && dns.ip.type == ESP_IPADDR_TYPE_V4) {
+            char dns_s[16];
+            snprintf(dns_s, sizeof(dns_s), IPSTR, IP2STR(&dns.ip.u_addr.ip4));
+            cJSON_AddStringToObject(r, "dns", dns_s);
+        }
+    }
     cJSON_AddStringToObject(r, "dev", proto_dev_id());
     cJSON_AddBoolToObject(r, "ap_mode", net_manager_is_ap());
     cJSON_AddBoolToObject(r, "connected", net_manager_connected());
@@ -311,7 +376,7 @@ static esp_err_t status_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(r, "proto", RELAY_PROTO_VER);
     cJSON_AddStringToObject(r, "fw", RELAY_FW_VER);
     cJSON_AddStringToObject(r, "name", CONFIG_RELAY_CONTRACT_DEVICE_NAME);
-    cJSON_AddStringToObject(r, "model", "ESP32-S3");
+    cJSON_AddStringToObject(r, "model", "esp32-S3 Relay");
     cJSON_AddStringToObject(r, "hostname", config_get()->wifi.hostname);
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);

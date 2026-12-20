@@ -1,7 +1,7 @@
 menu "Relay Contract"
     config RELAY_CONTRACT_DEVICE_NAME
         string "Device name shown on System Info page"
-        default "ESP32-S3 Relay"
+        default "ESP32-S3 控制台"
         help
             Display name reported by GET /api/status. Compile-time constant.
 endmenu

@@ -262,6 +262,18 @@ void net_manager_ip(char *buf, size_t len)
     snprintf(buf, len, IPSTR, IP2STR(&info.ip));
 }
 
+esp_err_t net_manager_get_ip_info(esp_netif_ip_info_t *info)
+{
+    if (!s_netif || !info) return ESP_ERR_INVALID_STATE;
+    return esp_netif_get_ip_info(s_netif, info);
+}
+
+esp_err_t net_manager_get_dns_info(esp_netif_dns_info_t *info)
+{
+    if (!s_netif || !info) return ESP_ERR_INVALID_STATE;
+    return esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, info);
+}
+
 /** @brief 读取 STA 关联 AP 的 RSSI；AP 模式或读取失败返回 0 */
 int net_manager_rssi(void)
 {

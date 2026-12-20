@@ -241,11 +241,14 @@ legend{color:var(--muted);font-size:12px;padding:0 6px}
       <div class="row"><label>遗嘱/保留</label><label class="chk"><input type="checkbox" id="mqRetain">retain 保留消息</label></div>
       <div class="row"><label>结果广播</label><label class="chk"><input type="checkbox" id="mqBroadcast">广播其他通道命令结果</label></div>
       <div class="btnbar" style="margin-left:0"><button class="btn" id="btnMqSave">保存</button></div>
-    </div><div class="col">
+    <!-- </div><div class="col">
       </div>
     </div></div>
-  </div>
-
+  </div> -->
+     </div><div class="col">
+      </div>
+    </div>
+  </div>  
   <!-- ============ GPIO 控制 ============ -->
   <div class="page" id="p-gpio">
     <h2>GPIO 控制</h2>
@@ -269,7 +272,7 @@ legend{color:var(--muted);font-size:12px;padding:0 6px}
     <div class="btnbar"><button class="btn" id="btnCmdSend">发送命令</button></div>
     <h3>响应日志</h3>
     <div class="log" id="gpioLog"></div>
-  </div>
+    </div>
 
   <!-- ============ 继电器设置 ============ -->
   <div class="page" id="p-relayset">
@@ -283,8 +286,7 @@ legend{color:var(--muted);font-size:12px;padding:0 6px}
     <div class="row"><label>互锁组</label><input type="text" id="rsInterlock" placeholder="1,2;3,4"></div>
     <div class="btnbar"><button class="btn" id="btnRsSave">保存</button></div>
     <div class="note" style="margin:14px 0 0 130px">修改引脚/路数会立即重新初始化 GPIO 并强制全路重写，无需重启。</div>
-  </div>
-
+    </div>
   <!-- ============ WiFi ============ -->
   <div class="page" id="p-wifi">
     <h2>WiFi</h2>
@@ -299,8 +301,7 @@ legend{color:var(--muted);font-size:12px;padding:0 6px}
     </div>
     <div class="btnbar"><button class="btn" id="btnWfSave">保存</button></div>
     <div class="note" style="margin:14px 0 0 130px">AP 模式使用开放热点 ESP32S3-Relay-XXXX / 192.168.4.1；保存 STA 凭据后设备会自动切网。</div>
-  </div>
-
+    </div>
   <!-- ============ 高级功能 ============ -->
   <div class="page" id="p-adv">
     <h2>高级功能</h2>
@@ -434,6 +435,12 @@ async function refreshStatus(){
     document.getElementById('sysHeap').textContent = Math.round((ST.free_heap||0)/1024) + 'kb';
     document.getElementById('sysUptime').textContent = fmtUptime(ST.uptime_s);
     document.getElementById('sysIp').textContent = ST.ip || '-';
+    if($('#p-net').classList.contains('on') && CFG && CFG.ip && CFG.ip.mode === 'dhcp') {
+      setVal('netAddr', ST.ip || '0.0.0.0');
+      setVal('netMask', ST.netmask || '0.0.0.0');
+      setVal('netGw', ST.gateway || '0.0.0.0');
+      setVal('netDns', ST.dns || '0.0.0.0');
+    }
     document.getElementById('sysProto').textContent = 'v' + ST.proto;
     document.getElementById('sysCh').textContent = ST.channels;
     $('#sysLinks').innerHTML =
@@ -456,7 +463,7 @@ function goto(p){
   var el = document.getElementById('p-' + p); if(el) el.classList.add('on');
   var links = document.querySelectorAll('.nav a');
   for(var j=0;j<links.length;j++) links[j].classList.toggle('on', links[j].getAttribute('data-p') === p);
-  if(p === 'sys' || p === 'wifi' || p === 'tcp') refreshStatus();
+  if(p === 'sys' || p === 'net' || p === 'wifi' || p === 'tcp') refreshStatus();
   if(p === 'gpio') refreshChannels();
 }
 
@@ -534,7 +541,7 @@ bind('btnWfScan', async function(){
   try{
     var j = await api('/api/wifi/scan');
     var aps = j.aps || []; sel.innerHTML = '';
-    if(!aps.length) sel.innerHTML = '<option>未发现热点</option>';
+    if(!aps.length) sel.innerHTML = '<option>未发现热点（确认手机/路由器2.4GHz已开启）</option>';
     aps.forEach(function(a){
       var o = document.createElement('option');
       o.value = a.ssid; o.textContent = (a.ssid || '(隐藏)') + '  ' + a.rssi + 'dBm';
@@ -627,7 +634,9 @@ document.getElementById('nav').addEventListener('click', function(e){
   await refreshStatus();
   await refreshChannels();
   initSSE();
-  setInterval(function(){ if($('#p-sys').classList.contains('on')) refreshStatus(); }, 5000);
+  setInterval(function(){
+    if($('#p-sys').classList.contains('on') || $('#p-net').classList.contains('on')) refreshStatus();
+  }, 2000);
 })();
 </script>
 </body>

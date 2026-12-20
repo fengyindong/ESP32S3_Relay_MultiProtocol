@@ -10,6 +10,7 @@
 
 #pragma once
 #include "relay_system.h"
+#include "esp_netif.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +30,8 @@ void net_manager_request_reconfigure(void);
 
 /** @brief 取得当前 IPv4 字符串；无 netif 时返回 "0.0.0.0"。 */
 void net_manager_ip(char *buf, size_t len);
+esp_err_t net_manager_get_ip_info(esp_netif_ip_info_t *info);
+esp_err_t net_manager_get_dns_info(esp_netif_dns_info_t *info);
 
 /** @brief STA 模式 RSSI；AP 模式返回 0。 */
 int net_manager_rssi(void);
