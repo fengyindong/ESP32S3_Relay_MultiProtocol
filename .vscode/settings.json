@@ -6,6 +6,6 @@
       "--query-driver=**",
       "--compile-commands-dir=c:\\Users\\Administrator\\Desktop\\ESP32S3_Relay_MultiProtocol\\build"
     ],
-    "idf.port": "COM21",
+    "idf.port": "COM23",
     "idf.flashType": "UART"
 }
