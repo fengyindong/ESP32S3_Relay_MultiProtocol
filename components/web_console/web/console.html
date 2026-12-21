@@ -359,6 +359,8 @@ var toastTimer = null;
 var pendingChannels = {};
 var commandTimer = null;
 var sseConnection = null;
+var relaySocket = null, wsReady = false, wsRetryTimer, wsHelloTimer;
+var relayCount = 8, relayRev = -1;
 function $(s){ return document.querySelector(s); }
 function val(id){ var e = document.getElementById(id); return e ? e.value : ''; }
 function checked(id){ var e = document.getElementById(id); return !!(e && e.checked); }
@@ -396,7 +398,8 @@ async function savePatch(patch, hint){
     toast((hint || '保存成功') + extra);
     await loadConfig();
     await refreshStatus();
-    initSSE();
+    stopRelayConnection();
+    startRelayConnection();
   }catch(e){ toast('请求失败：' + e.message, false); }
 }
 /* 密码脱敏占位符：为 ******** 时从补丁中剔除，保持 NVS 原值 */
@@ -500,7 +503,8 @@ function goto(p){
   var links = document.querySelectorAll('.nav a');
   for(var j=0;j<links.length;j++) links[j].classList.toggle('on', links[j].getAttribute('data-p') === p);
   if(p === 'sys' || p === 'net' || p === 'wifi' || p === 'tcp') refreshStatus();
-  if(p === 'gpio') refreshChannels();
+  if(p === 'gpio') startRelayConnection();
+  else stopRelayConnection();
 }
 
 /* ==================== ④ 各页保存 ==================== */
@@ -599,6 +603,7 @@ $('#wfScanList').addEventListener('click', function(){ if(this.value) setVal('wf
 /* ==================== ⑤ 统一协议命令与 GPIO 渲染 ==================== */
 function renderGrid(n){
   var g = $('#gpioGrid'); if(!g) return;
+  relayCount = n;
   g.innerHTML = '';
   for(var i=1;i<=n;i++){
     var d = document.createElement('div');
@@ -613,6 +618,7 @@ function renderGrid(n){
     });
     g.appendChild(d);
   }
+  renderChannels(Object.keys(CHSTATE).map(function(ch){ return {ch:Number(ch),value:CHSTATE[ch]}; }), true);
 }
 function renderChannels(arr, authoritative){
   if(!arr || !arr.length) return;
@@ -630,7 +636,7 @@ function renderChannels(arr, authoritative){
   });
 }
 function textForTargets(targets){
-  if(targets.length === (CFG.relay && CFG.relay.count || 8)) {
+  if(targets.length === relayCount) {
     var all = targets.every(function(t){ return t.value === 'on'; }) ? 'ALL ON' :
               targets.every(function(t){ return t.value === 'off'; }) ? 'ALL OFF' : null;
     if(all) return all;
@@ -642,12 +648,14 @@ async function sendTextCommand(command){
     var response = await fetch(CMD_PATH, {method:'POST', headers:{'Content-Type':'text/plain'}, body:command});
     var text = await response.text();
     log(text.trim());
+    if(response.status === 401){ location.href = '/login'; return; }
     if(!response.ok) toast(text.trim() || '指令失败', false);
     else toast(text.trim() || '已发送');
     return text;
   } catch(e) { log('ERROR ' + e.message); toast('指令发送失败：' + e.message, false); }
 }
 function sendTargets(targets){
+  if(sendWsCommand("set", targets)) return;
   targets.forEach(function(t){
     var current = CHSTATE[t.ch] || 'off';
     var value = t.value === 'toggle' ? (current === 'on' ? 'off' : 'on') : t.value;
@@ -662,18 +670,18 @@ function sendTargets(targets){
   return sendTextCommand(textForTargets(targets));
 }
 async function refreshChannels(){
+  if(sendWsCommand("get")) return;
   try{
     var j = await api(STATE_PATH);
-    renderChannels(j.channels, true);
-    log('snapshot rev=' + j.rev + ' event=' + j.event);
+    if(!wsReady) applyRelayMessage(j);
   }catch(e){ log('snapshot 失败 ' + e.message); }
 }
 bind('btnAllOn', function(){
-  var t = []; for(var i=1;i<=(CFG.relay && CFG.relay.count || 8);i++) t.push({ ch:i, value:'on' });
+  var t = []; for(var i=1;i<=relayCount;i++) t.push({ ch:i, value:'on' });
   sendTargets(t);
 });
 bind('btnAllOff', function(){
-  var t = []; for(var i=1;i<=(CFG.relay && CFG.relay.count || 8);i++) t.push({ ch:i, value:'off' });
+  var t = []; for(var i=1;i<=relayCount;i++) t.push({ ch:i, value:'off' });
   sendTargets(t);
 });
 bind('btnRefresh', refreshChannels);
@@ -682,22 +690,112 @@ bind('btnCmdSend', function(){
 });
 
 /* ==================== ⑥ SSE 实时通道 ==================== */
+function closeSSE(){
+  if(sseConnection) sseConnection.close();
+  sseConnection = null;
+}
 function initSSE(){
+  if(sseConnection || !window.EventSource) return;
+  var es = new EventSource(EVENTS_PATH);
+  sseConnection = es;
+  es.onmessage = function(ev){
+    if(sseConnection !== es) return;
+    var j;
+    try{ j = JSON.parse(ev.data); }catch(e){ return; }
+    if(j.type === 'hello') refreshChannels();
+    else applyRelayMessage(j);
+  };
+}
+function applyRelayMessage(j){
+  if(j.type === 'state'){
+    if((j.ref || j.event === 'snapshot' || checked('gpioAuto')) && j.channels && j.rev >= relayRev){
+      relayRev = j.rev;
+      renderChannels(j.channels, true);
+    }
+    log(j.event + ' rev=' + j.rev + (j.ref ? ' ref=' + j.ref : ''));
+    if(j.result === 'partial') toast('部分通道未执行，详见指令日志', false);
+    (j.failed || []).forEach(function(f){ log('X' + f.ch + ' ' + f.code + ': ' + f.message); });
+  }else if(j.type === 'error'){
+    log('error ' + j.code + ': ' + j.message);
+    toast(j.message || '指令失败', false);
+  }else if(j.type === 'ack'){
+    log('ack ' + j.ref + ' ' + j.phase);
+  }
+}
+function sendWsCommand(action, targets){
+  if(!wsReady || !relaySocket || relaySocket.readyState !== WebSocket.OPEN) return false;
+  var bytes = new Uint8Array(6);
+  window.crypto.getRandomValues(bytes);
+  var suffix = Array.from(bytes, function(b){ return b.toString(16).padStart(2,'0'); }).join('');
+  var cmd = {v:2, type:'cmd', id:'web-' + Date.now().toString(36) + '-' + suffix, action:action};
+  if(targets) cmd.targets = targets;
   try{
-    if(sseConnection) sseConnection.close();
-    sseConnection = null;
-    var selected = ST.mqtt ? 'mqtt' : (ST.tcp ? 'tcp' : (ST.ws ? 'ws' : 'http'));
-    if(selected !== 'http') return;
-    var es = new EventSource(EVENTS_PATH);
-    sseConnection = es;
-    es.onmessage = function(ev){
-      var j; try{ j = JSON.parse(ev.data); }catch(e){ return; }
-      if(j.type === 'state' && j.channels && checked('gpioAuto')) renderChannels(j.channels, true);
-      if(j.type === 'hello') log('hello capabilities=' + (j.capabilities || []).join(','));
-      if(j.type === 'error') log('error ' + j.code + ': ' + j.message);
-    };
-    es.onerror = function(){ /* EventSource 自动重连 */ };
-  }catch(e){ log('SSE 不可用：' + e.message); }
+    relaySocket.send(JSON.stringify(cmd));
+    return true;
+  }catch(e){
+    relaySocket.close();
+    return false;
+  }
+}
+function stopRelayConnection(){
+  clearTimeout(wsRetryTimer);
+  clearTimeout(wsHelloTimer);
+  closeSSE();
+  var socket = relaySocket;
+  relaySocket = null;
+  wsReady = false;
+  relayRev = -1;
+  if(socket) socket.close();
+}
+function startRelayConnection(){
+  if(!$('#p-gpio').classList.contains('on') || relaySocket) return;
+  var p = CFG.protocols || {}, ws = p.ws || {};
+  if(!window.WebSocket || !window.crypto || !ws.enabled || ws.mode === 'client' ||
+     (p.mqtt && p.mqtt.enabled) || (p.tcp && p.tcp.enabled)){
+    initSSE();
+    refreshChannels();
+    return;
+  }
+  var socket;
+  try{
+    socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') +
+                           location.host + (ws.path || '/ws'));
+  }catch(e){
+    initSSE();
+    refreshChannels();
+    log('WebSocket 不可用，使用 HTTP/SSE');
+    return;
+  }
+  relaySocket = socket;
+  wsHelloTimer = setTimeout(function(){ socket.close(); }, 1200);
+  socket.onmessage = function(ev){
+    if(relaySocket !== socket) return;
+    var j;
+    try{ j = JSON.parse(ev.data); }catch(e){ return; }
+    if(j.type === 'hello' && j.proto === 2){
+      clearTimeout(wsHelloTimer);
+      wsReady = true;
+      closeSSE();
+      relayRev = -1;
+      if(Number.isInteger(j.channels) && j.channels >= 1 && j.channels <= 8)
+        renderGrid(j.channels);
+      log('WebSocket 已连接，通道数 ' + j.channels);
+      refreshChannels();
+      return;
+    }
+    if(wsReady) applyRelayMessage(j);
+  };
+  socket.onclose = function(){
+    if(relaySocket !== socket) return;
+    clearTimeout(wsHelloTimer);
+    relaySocket = null;
+    wsReady = false;
+    relayRev = -1;
+    initSSE();
+    refreshChannels();
+    log('WebSocket 不可用，使用 HTTP/SSE');
+    wsRetryTimer = setTimeout(startRelayConnection, 5000);
+  };
 }
 
 /* ==================== ⑦ 事件绑定与启动 ==================== */
@@ -707,10 +805,9 @@ document.getElementById('nav').addEventListener('click', function(e){
 (async function init(){
   await loadConfig();
   await refreshStatus();
-  await refreshChannels();
-  initSSE();
+  startRelayConnection();
   document.addEventListener('visibilitychange', function(){
-    if(document.visibilityState === 'visible') refreshChannels();
+    if(document.visibilityState === 'visible' && $('#p-gpio').classList.contains('on')) refreshChannels();
   });
   setInterval(function(){
     if($('#p-sys').classList.contains('on') || $('#p-net').classList.contains('on')) refreshStatus();

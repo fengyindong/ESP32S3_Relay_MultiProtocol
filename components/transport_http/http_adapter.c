@@ -498,6 +498,7 @@ static void sse_task(void *arg)
 /** @brief 移交 SSE 长连接，使 HTTP 服务任务能继续处理控制 POST。 */
 static esp_err_t sse_handler(httpd_req_t *req)
 {
+    if (config_get()->http.require_token && !guard(req)) return ESP_OK;
     if (xSemaphoreTake(s_sse_slot, 0) != pdTRUE) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_sendstr(req, "SSE subscriber already connected");

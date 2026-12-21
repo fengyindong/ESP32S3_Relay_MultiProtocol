@@ -12,7 +12,7 @@
 |---|---|
 | 主控 | ESP32-S3（ESP-IDF **v6.1**，推荐 v6.1.3） |
 | 功能 | 8 路继电器开关 / 查询 / 点动、状态主动上报、确认与错误应答 |
-| 传输 | MQTT 保持 JSON；TCP Client 和 HTTP 使用文本指令；WebSocket 作为兼容通道保留 |
+| 传输 | MQTT 保持 JSON；TCP Client 和 HTTP 使用文本指令；WebSocket 启用时，GPIO 页面优先使用 v2 JSON 长连接 |
 | 网络 | STA 模式，DHCP 动态 IP 或静态 IP，控制台可切换 |
 | 管理 | 浏览器访问 `http://<设备IP>/` → 登录页 → 控制台 |
 | 配置 | WiFi、IP、各协议主题/URI/端点、账号密码全部可在控制台修改并存 NVS |
@@ -202,7 +202,7 @@ WS 连接建立、MQTT 上线时设备主动发送一次：
 | WebSocket | 发送 Text Frame（UTF-8 JSON） | 同连接回送 Text Frame；`hello` 在连接建立时发送 | 模式、URI、path、子协议 |
 | HTTP | `POST /api/relay`，`Content-Type: text/plain` 时使用文本指令；仍兼容 v2 JSON | 文本指令立即返回 `QUEUED`，实际状态由 `GET /api/state` 或 SSE 返回；JSON 请求保持原响应 | `cmd_path`、`state_path`、`events_path`、是否强制 token |
 
-MQTT 的发布、订阅和上报 JSON 不变。MQTT、TCP Client、WebSocket 服务端最多启用其中一个。网页 HTTP 控制请求会转换成内部命令，执行结果只送到当前选中的通信通道。没有外部通道启用时，由 HTTP/SSE 为网页控制回传状态。
+MQTT 的发布、订阅和上报 JSON 不变。MQTT、TCP Client、WebSocket 服务端最多启用其中一个。网页 HTTP 控制请求会转换成内部命令，执行结果只送到当前选中的通信通道。GPIO 页面在 WebSocket 可用时通过同一连接收发 v2 JSON，收到 `hello` 后按通道数渲染并关闭 SSE。WS 不可用时，页面通过 HTTP 文本命令和 SSE 接收本页操作结果。已发出的命令断线后不自动重试，页面重新读取状态。
 
 ---
 
@@ -619,4 +619,6 @@ PING
 
 HTTP 使用 `POST /api/relay`，请求头为 `Content-Type: text/plain`。设备立即返回 `QUEUED`，执行后的状态通过当前选中的通道返回，也可以从 `/api/state` 查询。TCP Client 使用相同指令和响应。TCP 发送端应为每条指令加 `\n`，没有换行时设备会在 200 ms 无新字节后执行完整指令。典型响应为 `OK ok rev=18 X1=on` 和 `ERR 2001 channel must be X1..X8`。
 
-GPIO 任务仍然只有一个写入者。HTTP 文本指令和 TCP 指令异步进入队列，原有 HTTP JSON 接口继续兼容。继电器状态改为每批命令只提交一次 NVS，减少 `ALL ON` 与 `ALL OFF` 的等待时间。MQTT、TCP Client、WebSocket 服务端只能启用一个。旧配置里的 `always_broadcast` 字段保留用于兼容，当前状态路由只发往选中的通信通道。
+GPIO 任务仍然只有一个写入者。HTTP 文本指令和 TCP 指令异步进入队列，原有 HTTP JSON 接口继续兼容。继电器状态改为每批命令只提交一次 NVS，减少 `ALL ON` 与 `ALL OFF` 的等待时间。MQTT、TCP Client、WebSocket 服务端只能启用一个。旧配置里的 `always_broadcast` 字段保留用于兼容。主动状态按所选通信通道上报，网页的降级 HTTP 命令额外通过 SSE 回传自身执行结果。
+
+单路首次实际切换立即执行。同一路在 `min_interval_ms` 内再次改变电平时立即返回忙碌错误，相同状态的重复设置仍可直接成功。互锁断开与点动到期断开不等待最小间隔。跨通道主动广播的 `event:change` 合并窗口为 200 ms，命令执行结果独立回传。

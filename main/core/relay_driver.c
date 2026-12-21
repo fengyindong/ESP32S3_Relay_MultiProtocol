@@ -13,6 +13,7 @@
 #include "driver/gpio.h"
 #include "nvs.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -27,6 +28,7 @@ static bool s_dirty;
 static QueueHandle_t s_save_queue;
 /* GPIO 执行使用已应用的配置，避免热更新尚未出队时写到新引脚。 */
 static relay_cfg_t s_applied_cfg;
+static int64_t s_last_action_us[RELAY_MAX_CH];
 
 typedef struct {
     relay_point_t points[RELAY_MAX_CH];
@@ -92,6 +94,7 @@ esp_err_t relay_driver_init(void)
     s_save_queue = xQueueCreate(1, sizeof(relay_state_snapshot_t));
     if (!s_save_queue) return ESP_ERR_NO_MEM;
     s_applied_cfg = config_get()->relay;
+    memset(s_last_action_us, 0, sizeof(s_last_action_us));
     const relay_cfg_t *c = &s_applied_cfg;
     uint64_t mask = 0;
     for (int i = 0; i < c->count; i++) mask |= (uint64_t)1 << c->gpios[i];
@@ -133,16 +136,19 @@ esp_err_t relay_driver_init(void)
 }
 
 /**
- * @brief 执行单通道动作并检查互锁；历史 min_interval_ms 字段不阻塞合法切换。
+ * @brief 执行单通道动作。最小间隔只限制同一路重复切换，不等待。
  */
 esp_err_t relay_driver_set(uint8_t ch, uint8_t op)
 {
     const relay_cfg_t *c = &s_applied_cfg;
     if (ch < 1 || ch > c->count || op > 2) return ESP_ERR_INVALID_ARG;
     int i = ch - 1;
-    /* 不在 GPIO 执行路径拒绝快速点击；这样不会因队列到达间隔触发 4001。 */
-
     bool target = (op == 2) ? !s_points[i].value : (bool)op;
+    if (target == s_points[i].value && s_points[i].physical != 0xFF) return ESP_OK;
+    int64_t last = s_last_action_us[i];
+    int64_t interval_us = (int64_t)c->min_interval_ms * 1000;
+    if (last && interval_us > 0 && esp_timer_get_time() - last < interval_us)
+        return ESP_ERR_INVALID_STATE;
     /* 互锁：打开某路前，自动关闭同组的其它通道（例如正反转继电器不可同时吸合） */
     if (target) {
         for (int g = 0; g < c->interlock_groups; g++) {
@@ -152,10 +158,13 @@ esp_err_t relay_driver_set(uint8_t ch, uint8_t op)
             if (other && other <= c->count && s_points[other-1].value) {
                 esp_err_t e = apply_point(other, false);
                 if (e != ESP_OK) return e;
+                s_last_action_us[other - 1] = esp_timer_get_time();
             }
         }
     }
-    return apply_point(ch, target);
+    esp_err_t err = apply_point(ch, target);
+    if (err == ESP_OK) s_last_action_us[i] = esp_timer_get_time();
+    return err;
 }
 
 /** @brief 点动起始动作；结束由 proto_schedule_pulse_off 定时器安排 */
@@ -163,6 +172,16 @@ esp_err_t relay_driver_pulse(uint8_t ch, uint32_t ms)
 {
     if (ms < 50 || ms > 60000) return ESP_ERR_INVALID_ARG;
     return relay_driver_set(ch, 1);
+}
+
+/** @brief 点动到期强制断开，最小间隔不延长点动时间。 */
+esp_err_t relay_driver_pulse_off(uint8_t ch)
+{
+    if (ch < 1 || ch > s_applied_cfg.count) return ESP_ERR_INVALID_ARG;
+    if (!s_points[ch - 1].value) return ESP_OK;
+    esp_err_t err = apply_point(ch, false);
+    if (err == ESP_OK) s_last_action_us[ch - 1] = esp_timer_get_time();
+    return err;
 }
 
 /** @brief 只读快照拷贝，供归一化层构造 state 消息 */
@@ -184,6 +203,7 @@ uint32_t relay_driver_rev(void) { return s_rev; }
 esp_err_t relay_driver_update_cfg(void)
 {
     s_applied_cfg = config_get()->relay;
+    memset(s_last_action_us, 0, sizeof(s_last_action_us));
     const relay_cfg_t *c = &s_applied_cfg;
     uint64_t mask = 0;
     for (int i = 0; i < c->count; i++) mask |= (uint64_t)1 << c->gpios[i];

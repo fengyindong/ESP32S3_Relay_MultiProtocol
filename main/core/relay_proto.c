@@ -46,6 +46,8 @@ static int s_idem_pos;
 static QueueHandle_t s_queue;
 static uint32_t s_seq;
 static char s_dev[RELAY_DEV_ID_LEN];
+static int64_t s_pulse_due[RELAY_MAX_CH];
+#define CHANGE_DEBOUNCE_MS 200
 
 /** @brief 单调毫秒时钟，用于 ttl 过期判定与时间戳生成 */
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
@@ -53,7 +55,14 @@ static uint32_t next_seq(void)
 {
     return __atomic_add_fetch(&s_seq, 1u, __ATOMIC_RELAXED);
 }
-static char *dump(cJSON *o) { return cJSON_PrintUnformatted(o); }
+/** @brief 序列化并释放临时协议树，调用方拥有返回的 JSON 字符串。 */
+static char *dump(cJSON *o)
+{
+    if (!o) return NULL;
+    char *json = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    return json;
+}
 
 /**
  * @brief 构造所有上行消息共有的信封：v / type / dev / ts / seq。
@@ -189,6 +198,7 @@ static proto_src_t active_transport(void)
 
 static void broadcast_active(const char *json)
 {
+    if (!json) return;
     proto_src_t src = active_transport();
     if (s_bcast[src]) s_bcast[src](json);
 }
@@ -328,18 +338,23 @@ static char *handle_cmd(cmd_envelope_t *env)
             if (!is_pulse && op < 0) return make_error(2003, id, "value must be on/off/toggle");
             cJSON *jm = cJSON_GetObjectItemCaseSensitive(e, "ms");
             ms[n] = cJSON_IsNumber(jm) ? (uint32_t)jm->valueint : 500;
+            if (is_pulse && (ms[n] < 50 || ms[n] > 60000))
+                return make_error(1005, id, "pulse milliseconds must be 50..60000");
             chs[n] = (uint8_t)jc->valueint;
             ops[n] = (uint8_t)op;
             n++;
         }
         cJSON *failed = cJSON_CreateArray();
         int ok = 0;
+        int busy = 0;
         for (int i = 0; i < n; i++) {
             esp_err_t err = relay_driver_set(chs[i], ops[i]);
             if (err == ESP_OK) {
                 ok++;
                 if (is_pulse) proto_schedule_pulse_off(chs[i], ms[i]);
+                else s_pulse_due[chs[i] - 1] = 0;
             } else {
+                if (err == ESP_ERR_INVALID_STATE) busy++;
                 cJSON *f = cJSON_CreateObject();
                 cJSON_AddNumberToObject(f, "ch", chs[i]);
                 cJSON_AddNumberToObject(f, "code", err == ESP_ERR_INVALID_STATE ? 4004 : 4001);
@@ -350,11 +365,15 @@ static char *handle_cmd(cmd_envelope_t *env)
         }
         if (ok == 0) {
             cJSON_Delete(failed);
-            return make_error(4001, id, "no target could be executed");
+            bool web_busy = busy == n && (env->route.src == PROTO_SRC_WS ||
+                                         (env->route.src == PROTO_SRC_HTTP && env->route.text_mode));
+            return make_error(web_busy ? 4004 : 4001, id,
+                              web_busy ? "min interval not elapsed" : "no target could be executed");
         }
         relay_point_t pts[RELAY_MAX_CH];
-        int np = env->route.src == PROTO_SRC_HTTP && env->route.text_mode
-                 ? collect_points(NULL, 0, pts) : collect_points(chs, n, pts);
+        bool full_state = env->route.src == PROTO_SRC_WS ||
+                          (env->route.src == PROTO_SRC_HTTP && env->route.text_mode);
+        int np = full_state ? collect_points(NULL, 0, pts) : collect_points(chs, n, pts);
         return make_state(PROTO_EV_EXEC, id, is_pulse ? "pulse" : cause,
                           cJSON_GetArraySize(failed) ? "partial" : "ok",
                           pts, np, failed, http_downgrade);
@@ -397,7 +416,35 @@ static void relay_task(void *arg)
         return;
     }
     cmd_envelope_t env;
-    while (xQueueReceive(s_queue, &env, portMAX_DELAY) == pdTRUE) {
+    int64_t change_due = 0;
+    const char *change_cause = "cmd";
+    for (;;) {
+        int64_t now = now_ms();
+        int64_t next_due = 0;
+        for (int i = 0; i < RELAY_MAX_CH; i++) {
+            if (!s_pulse_due[i]) continue;
+            if (s_pulse_due[i] <= now) {
+                s_pulse_due[i] = 0;
+                uint32_t rev = relay_driver_rev();
+                relay_driver_pulse_off((uint8_t)(i + 1));
+                if (rev != relay_driver_rev()) {
+                    change_due = now + CHANGE_DEBOUNCE_MS;
+                    change_cause = "pulse";
+                }
+                relay_driver_schedule_save();
+            } else if (!next_due || s_pulse_due[i] < next_due) {
+                next_due = s_pulse_due[i];
+            }
+        }
+        if (change_due && change_due <= now) {
+            const system_cfg_t *cfg = config_get();
+            if (cfg->relay.report_change || strcmp(change_cause, "pulse") == 0)
+                proto_broadcast_event(PROTO_EV_CHANGE, change_cause, NULL, 0);
+            change_due = 0;
+        }
+        if (change_due && (!next_due || change_due < next_due)) next_due = change_due;
+        TickType_t wait = next_due ? pdMS_TO_TICKS(next_due - now) + 1 : portMAX_DELAY;
+        if (xQueueReceive(s_queue, &env, wait) != pdTRUE) continue;
         if (!env.root) {
             relay_driver_update_cfg();
             continue;
@@ -417,7 +464,11 @@ static void relay_task(void *arg)
             else free(out);
             if (env.done_sem) xSemaphoreGive((SemaphoreHandle_t)env.done_sem);
         } else if (http_text) {
+            proto_src_t active = active_transport();
             broadcast_active(out);
+            /* 网页降级时仍需要确认自己的 HTTP 命令。 */
+            if (active != PROTO_SRC_HTTP && out && s_bcast[PROTO_SRC_HTTP])
+                s_bcast[PROTO_SRC_HTTP](out);
             free(out);
         } else {
             deliver_result(&env.route, out);
@@ -425,10 +476,10 @@ static void relay_task(void *arg)
         }
         cJSON_Delete(env.root);
 
-        /* 外部命令已携带执行结果，HTTP 入队命令需主动回传当前通道状态。 */
-        if (changed && !http_text &&
-            ((env.route.src == PROTO_SRC_HTTP && !env.sync) || env.route.src != active_transport()))
-            proto_broadcast_event(PROTO_EV_CHANGE, "cmd", NULL, 0);
+        if (changed && !http_text && env.route.src != active_transport()) {
+            change_due = now_ms() + CHANGE_DEBOUNCE_MS;
+            change_cause = "cmd";
+        }
         if (changed) relay_driver_schedule_save();
     }
 }
@@ -441,7 +492,7 @@ esp_err_t proto_core_init(void)
     snprintf(s_dev, sizeof(s_dev), "fengyindong0001");
     s_queue = xQueueCreate(RELAY_QUEUE_LEN, sizeof(cmd_envelope_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(relay_task, "relay", 6144, xTaskGetCurrentTaskHandle(), 5, NULL) != pdPASS)
+    if (xTaskCreate(relay_task, "relay", 6144, xTaskGetCurrentTaskHandle(), tskIDLE_PRIORITY + 6, NULL) != pdPASS)
         return ESP_ERR_NO_MEM;
     uint32_t init_result;
     xTaskNotifyWait(0, 0, &init_result, portMAX_DELAY);
@@ -678,38 +729,13 @@ char *proto_text_response(const char *json)
     return out;
 }
 
-/* 点动结束：定时器回调投递一条内部 off 命令，仍由 relay 任务执行 GPIO */
-/**
- * @brief 点动定时器回调：伪造一条内部 set off 命令重新入队。
- * @note  不直接调用 relay_driver_set，保证 GPIO 仍只由 relay 任务写。
- */
-static void pulse_off_cb(void *arg)
-{
-    uint8_t ch = (uint8_t)(uintptr_t)arg;
-    char body[160];
-    snprintf(body, sizeof(body),
-             "{\"v\":2,\"type\":\"cmd\",\"id\":\"int-off-%u-%u\",\"action\":\"set\","
-             "\"targets\":[{\"ch\":%u,\"value\":\"off\"}]}",
-             (unsigned)ch, (unsigned)(esp_timer_get_time() / 1000), (unsigned)ch);
-    cJSON *root = cJSON_Parse(body);
-    if (!root) return;
-    cmd_envelope_t env = {0};
-    env.route.src = PROTO_SRC_HTTP;   /* 不需要回投 */
-    env.root = root;
-    proto_submit(&env);
-}
-
+/** @brief 在 relay 任务中登记点动截止时间，下一次等待队列时一并处理。 */
 esp_err_t proto_schedule_pulse_off(uint8_t ch, uint32_t ms)
 {
-    esp_timer_handle_t t = NULL;
-    esp_timer_create_args_t a = {
-        .callback = pulse_off_cb,
-        .arg = (void *)(uintptr_t)ch,
-        .name = "pulse_off",
-    };
-    esp_err_t e = esp_timer_create(&a, &t);
-    if (e != ESP_OK) return e;
-    return esp_timer_start_once(t, (uint64_t)ms * 1000);
+    if (ch < 1 || ch > RELAY_MAX_CH || ms < 50 || ms > 60000)
+        return ESP_ERR_INVALID_ARG;
+    s_pulse_due[ch - 1] = now_ms() + ms;
+    return ESP_OK;
 }
 
 const char *proto_dev_id(void) { return s_dev; }

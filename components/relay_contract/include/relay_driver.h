@@ -32,6 +32,9 @@ esp_err_t relay_driver_set(uint8_t ch, uint8_t op);
  */
 esp_err_t relay_driver_pulse(uint8_t ch, uint32_t ms);
 
+/** @brief 由 relay 任务在点动到期时断开通道。 */
+esp_err_t relay_driver_pulse_off(uint8_t ch);
+
 /**
  * @brief 拷贝当前全部通道状态。
  * @param out 输出数组，至少容纳 max 个 relay_point_t

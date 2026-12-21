@@ -100,7 +100,7 @@ typedef enum {
  */
 typedef struct {
     proto_src_t src;                        /**< 来源通道，决定调用哪个发送回调 */
-    void       *reply_ctx;                  /**< MQTT:NULL / WS:(void*)fd / HTTP:NULL */
+    void       *reply_ctx;                  /**< MQTT:NULL / WS:会话标识 / HTTP:NULL */
     char        reply_to[RELAY_TOPIC_LEN];  /**< 应答目标；MQTT 为 state_topic，其余留空 */
     bool         text_mode;
 } reply_route_t;
