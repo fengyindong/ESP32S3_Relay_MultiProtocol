@@ -1,6 +1,6 @@
 # ESP32-S3 多协议继电器控制系统（ESP-IDF v6.1）
 
-> MQTT / TCP Client / WebSocket / HTTP 只是运输管道，四者承载**同一份 v2 应用层 JSON 协议**。
+> MQTT 保持 v2 应用层 JSON 协议；网页 HTTP 和 TCP Client 使用轻量文本指令，设备内部仍统一排队执行 GPIO。
 > 本仓库同时包含**方案设计**与**可编译的完整源码**（`main/` + `components/` + 根目录工程文件），
 > 控制台 UI 参考智嵌物联（ZQWL）GE 串口服务器风格。
 
@@ -12,13 +12,13 @@
 |---|---|
 | 主控 | ESP32-S3（ESP-IDF **v6.1**，推荐 v6.1.3） |
 | 功能 | 8 路继电器开关 / 查询 / 点动、状态主动上报、确认与错误应答 |
-| 传输 | MQTT / TCP Client / WebSocket / HTTP 四条管道可同时启用，控制台可单独开关与配置 |
+| 传输 | MQTT 保持 JSON；TCP Client 和 HTTP 使用文本指令；WebSocket 作为兼容通道保留 |
 | 网络 | STA 模式，DHCP 动态 IP 或静态 IP，控制台可切换 |
 | 管理 | 浏览器访问 `http://<设备IP>/` → 登录页 → 控制台 |
 | 配置 | WiFi、IP、各协议主题/URI/端点、账号密码全部可在控制台修改并存 NVS |
 | 安全 | 管理面 session token；首次登录强制改密；boot guard 防配置锁死 |
 
-**核心设计原则**：协议归一化层只认识 JSON 和继电器，不认识 MQTT/TCP/WS/HTTP；`components/transport_*` 四个适配器只负责"搬运"，不做业务判断。
+**核心设计原则**：MQTT 继续使用 v2 JSON；HTTP/TCP 文本指令在适配器入口转换为内部命令，再由同一个 relay 任务执行，避免网页控制绑定 MQTT 报文格式。
 
 ---
 
@@ -41,7 +41,7 @@
 
 ---
 
-## 3. 统一应用层 JSON 协议（v2）
+## 3. MQTT/WS 应用层 JSON 协议（v2）
 
 ### 3.1 信封（所有消息共有）
 
@@ -193,16 +193,16 @@ WS 连接建立、MQTT 上线时设备主动发送一次：
 
 前端据此动态渲染通道数量，**不再硬编码**。
 
-### 3.7 四种传输承载同一份协议
+### 3.7 MQTT/WS JSON 与 HTTP/TCP 文本入口
 
 | 传输 | 命令承载 | 状态承载 | 可配置项 |
 |---|---|---|---|
-| MQTT | 发布 JSON 到 `cmd_topic` | 按 `reply_to` 发布到 `state_topic`；可配置 `always_broadcast` 额外广播 | Broker URI、端口、用户/密码、`cmd_topic`、`state_topic`、QoS、retain |
-| **TCP Client** | 服务器下发「一行 JSON + `\n`」，设备外连 | 同 socket 回送「一行 JSON + `\n`」；上线推 hello，空闲推 `: ping` | `host`、`port`、`client_id`、`reconnect_ms`、`keepalive_s`、`always_broadcast` |
+| MQTT | 发布 JSON 到 `cmd_topic` | 命令应答及状态上报只发到 `state_topic` | Broker URI、端口、用户/密码、`cmd_topic`、`state_topic`、QoS、retain |
+| **TCP Client** | 服务器下发一行文本指令，通常以 `\n` 结束，也接受末尾静默 200 ms 后的完整文本命令 | 同 socket 回送一行文本结果；上线推 `READY`，空闲推 `: ping` | `host`、`port`、`client_id`、`reconnect_ms`、`keepalive_s` |
 | WebSocket | 发送 Text Frame（UTF-8 JSON） | 同连接回送 Text Frame；`hello` 在连接建立时发送 | 模式、URI、path、子协议 |
-| HTTP | `POST /api/relay`，body 为 JSON | 响应体直接是 state/error JSON；`GET /api/events` 用 SSE 推送主动上报 | `cmd_path`、`state_path`、`events_path`、是否强制 token |
+| HTTP | `POST /api/relay`，`Content-Type: text/plain` 时使用文本指令；仍兼容 v2 JSON | 文本指令立即返回 `QUEUED`，实际状态由 `GET /api/state` 或 SSE 返回；JSON 请求保持原响应 | `cmd_path`、`state_path`、`events_path`、是否强制 token |
 
-**一致性规则**：四种方式收到的 `cmd` 字节结构相同，回送的 `state`/`error` 字节结构也相同，差异仅在 `ts`/`seq` 等动态字段与 `ack_suppressed`（HTTP 专属）。TCP Client 只是多了一层「换行分帧」，不改协议本身；其 `PROTO_SRC_TCP = 4` 与新增的第 4 个发送回调槽一一对应。
+MQTT 的发布、订阅和上报 JSON 不变。MQTT、TCP Client、WebSocket 服务端最多启用其中一个。网页 HTTP 控制请求会转换成内部命令，执行结果只送到当前选中的通信通道。没有外部通道启用时，由 HTTP/SSE 为网页控制回传状态。
 
 ---
 
@@ -251,10 +251,10 @@ flowchart TB
 ### 归一化层与传输解耦的三个机制
 
 1. **发送回调注册表**：适配器启动时注册 `proto_send_cb(src, cb, user)`；归一化层只调回调，不知道 topic / fd / httpd_req。
-2. **`reply_route_t`**：`src` + `reply_ctx` + `reply_to`。MQTT 存 topic 字符串，WS 存 socket fd，HTTP / TCP 为 `NULL`（TCP 的 socket 由适配器自己持有）。
+2. **`reply_route_t`**：`src` + `reply_ctx` + `reply_to` + `text_mode`。MQTT/WS 使用 JSON，HTTP/TCP 文本入口使用 `text_mode`，TCP socket 仍由适配器持有。
 3. **同步 / 异步双入口，唯一执行者**：
    - MQTT / WS / TCP 用 `proto_submit()` 入队后立即返回；
-   - HTTP 用 `proto_submit_sync()` 入队并等结果（因为 POST 的 `httpd_req_t*` 在 handler 返回后失效）；
+   - HTTP JSON 请求使用 `proto_submit_sync()` 保持兼容；HTTP 文本指令使用 `proto_submit()`，立即返回 `QUEUED`；
    - 两条路径都由**同一个 relay 任务**执行 GPIO，天然串行化，无并发写冲突。
 
 ### 命令处理流程
@@ -264,11 +264,12 @@ flowchart TB
   → relay 任务出队
   → 校验 v / type / id / dev / ttl / schema（失败 → error）
   → ack_mode:both 时先发 ack(phase:accepted)
-  → 校验通道范围 / 互锁 / 最小间隔
+  → 校验通道范围 / 互锁
   → 驱动层原子执行（批量失败整批回滚）
   → 更新 rev，生成 state
-  → 按 reply_to 回投；always_broadcast 时额外广播到 state_topic
-  → 状态变化时发 event:change（200ms 去抖）
+  → 命令结果回送到发起命令的传输通道
+  → 网页 HTTP 命令的执行结果发送到当前选中的通信通道
+  → 其他状态变化按 relay.report_change 设置发送
 ```
 
 **幂等**：`id` 最近 64 条环形缓存，重复 ID 直接回上次结果，不重复动作。
@@ -380,7 +381,7 @@ NVS 中 wifi.ssid 为空
 | POST | `/api/reboot` | 重启设备（先回 200 再延迟 1.5s 重启） |
 | GET | `/api/wifi/scan` | 扫描附近 AP，返回 `{"aps":[{"ssid","rssi","auth"}]}` |
 | GET | `/api/status` | 设备名 / 型号 / 固件 / MAC / 堆内存 / 运行时长 / IP / 各通道启用与 TCP 连接状态 |
-| POST | `/api/relay` | **统一协议命令入口**（body = cmd JSON） |
+| POST | `/api/relay` | 文本指令入口（`Content-Type: text/plain`）；仍兼容 body = v2 cmd JSON |
 | GET | `/api/state` | 协议格式的全量状态快照 |
 | GET | `/api/events` | SSE 流式推送 state / hello |
 | GET | `<ws.path>` | WebSocket 升级端点 |
@@ -512,14 +513,14 @@ dependencies:
 | TCP Client | 启用、服务器、端口、设备ID、Keepalive、重连间隔、主动上报、SSL 预留、连接状态徽标、帧格式说明 | `/api/config` 的 `protocols.tcp`、`/api/status` |
 | MQTT 设置 | 启用、协议、服务器 + 端口（合成 `uri`）、用户名/密码、QOS、订阅 / 发布 Topic、retain、结果广播 | `/api/config` 的 `protocols.mqtt` |
 | GPIO 控制 | X1..X8 点阵与继电器开关图形、全开 / 全关、协议命令手工发送、响应日志；SSE 实时刷新 | `<cmd_path>`、`<state_path>`、`<events_path>` |
-| 继电器设置 | 路数、GPIO 引脚、上电恢复、最小间隔、主动上报、低电平有效、互锁组 | `/api/config` 的 `relay` 分组 |
+| 继电器设置 | 路数、GPIO 引脚、上电恢复、最小间隔（兼容字段）、主动上报、低电平有效、互锁组 | `/api/config` 的 `relay` 分组 |
 | WiFi | 模式（STA / AP）、SSID + 搜索、密码、加密/连接模式说明、信号强度、扫描结果 | `/api/config` 的 `wifi`、`/api/wifi/scan`、`/api/status` |
 | 高级功能 | 已实现的 5 个开关 + 明确标注「预留、不可勾选」的 4 项（NTP / 串口 / TCP 桥接 / Modbus） | `/api/config` |
 | 密码 | 原密码 / 新密码 / 确认新密码 | `/api/password` |
 
 登录页同步改为同一套深色顶栏 + 渐变按钮风格。控制台所有配置保存都走**部分更新**
 （POST `/api/config` 只提交当前页面分组），密码字段为 `********` 时不回写，避免覆盖 NVS 原值。
-GPIO 页面发出的命令仍是 v2 协议 JSON，与 MQTT / WS / TCP 收到的一致。
+GPIO 页面使用 HTTP 文本指令，点击后立即显示排队结果，并通过 SSE 更新状态。MQTT 页面仍显示并使用 README 定义的 v2 JSON 发布/订阅协议。
 
 > 未实现的功能一律以禁用控件 + 「预留」文案呈现，不伪装成可用开关。
 
@@ -574,8 +575,8 @@ idf.py -p COMx flash monitor
 
 ## 8. 验收清单
 
-- [ ] 四种传输发送相同的 `cmd`，返回的 `state`/`error` 结构一致
-- [ ] TCP Client 连上服务器先收 `hello`；按 `\n` 分帧下发命令能回投同格式 `state`；断线后按 `reconnect_ms` 自动重连
+- [ ] MQTT/WS 保持 v2 JSON；HTTP/TCP 文本指令能转换为同一套 GPIO 动作
+- [ ] TCP Client 连上服务器先收 `READY`；按 `\n` 分帧下发文本命令并返回 `OK/ERR`；断线后按 `reconnect_ms` 自动重连
 - [ ] `ack_mode:"both"` 在 MQTT / WS 下先收 `ack` 再收 `state`；HTTP 只收一次且 `ack_suppressed:true`
 - [ ] 批量 `set` 任一失败 → `result:"partial"` + `failed[]` 明细，或整批回滚 `error`
 - [ ] 通道越界 `2001`、未认证 `3001`、命令过期 `4003` 均带 `hint`
@@ -595,3 +596,27 @@ idf.py -p COMx flash monitor
 - ESP WebSocket Client：<https://docs.espressif.com/projects/esp-protocols/esp_websocket_client/docs/latest/index.html>
 - HTTP Server（含 WS 支持）：<https://docs.espressif.com/projects/esp-idf/en/latest/api-reference/protocols/esp_http_server.html>
 - ESP-IDF v6.1 API 索引：<https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/index.html>
+
+## 10. HTTP/TCP 文本控制协议（V2）
+
+MQTT 保持原有 v2 JSON 发布、订阅和状态上报格式。网页 GPIO 页面与 TCP Client 使用短文本指令，按钮操作不需要构造或等待完整 JSON 事务。
+
+系统信息接口返回设备名称 `ESP32-S3 控制台`、型号 `esp32-S3 Relay`、固件版本 `V2.0`、设备 ID `fengyindong0001`，MAC 从芯片的 Wi-Fi STA 接口实时读取。
+
+指令不区分大小写，每条指令占一行：
+
+```text
+SET X1 ON
+SET X1 OFF
+TOGGLE X1
+ALL ON
+ALL OFF
+GET
+GET X3
+PULSE X3 500
+PING
+```
+
+HTTP 使用 `POST /api/relay`，请求头为 `Content-Type: text/plain`。设备立即返回 `QUEUED`，执行后的状态通过当前选中的通道返回，也可以从 `/api/state` 查询。TCP Client 使用相同指令和响应。TCP 发送端应为每条指令加 `\n`，没有换行时设备会在 200 ms 无新字节后执行完整指令。典型响应为 `OK ok rev=18 X1=on` 和 `ERR 2001 channel must be X1..X8`。
+
+GPIO 任务仍然只有一个写入者。HTTP 文本指令和 TCP 指令异步进入队列，原有 HTTP JSON 接口继续兼容。继电器状态改为每批命令只提交一次 NVS，减少 `ALL ON` 与 `ALL OFF` 的等待时间。MQTT、TCP Client、WebSocket 服务端只能启用一个。旧配置里的 `always_broadcast` 字段保留用于兼容，当前状态路由只发往选中的通信通道。

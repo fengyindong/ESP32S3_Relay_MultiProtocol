@@ -30,6 +30,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <ctype.h>
 
 static const char *TAG = "proto";
 
@@ -39,8 +40,7 @@ typedef struct { proto_send_cb cb; void *user; } sender_t;
 
 /* 下标 0 保留，1..4 对应 PROTO_SRC_*（含新增的 TCP Client） */
 static sender_t s_senders[5];
-static proto_broadcast_cb s_bcast[6];
-static int s_bcast_n;
+static proto_broadcast_cb s_bcast[5];
 static idem_t s_idem[RELAY_IDEM_CACHE];
 static int s_idem_pos;
 static QueueHandle_t s_queue;
@@ -49,7 +49,10 @@ static char s_dev[RELAY_DEV_ID_LEN];
 
 /** @brief 单调毫秒时钟，用于 ttl 过期判定与时间戳生成 */
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
-static uint32_t next_seq(void) { return ++s_seq; }
+static uint32_t next_seq(void)
+{
+    return __atomic_add_fetch(&s_seq, 1u, __ATOMIC_RELAXED);
+}
 static char *dump(cJSON *o) { return cJSON_PrintUnformatted(o); }
 
 /**
@@ -175,35 +178,28 @@ static void deliver(const reply_route_t *route, const char *json)
 }
 
 /** @brief 向所有已注册的广播回调（WS 客户端 / SSE 队列）投递同一条 JSON */
-static void broadcast_all(const char *json)
-{
-    for (int i = 0; i < s_bcast_n; i++) if (s_bcast[i]) s_bcast[i](json);
-}
-
-/* always_broadcast：把命令结果额外发布到 MQTT state_topic */
-/**
- * @brief 可选旁路：把命令结果额外发布到 MQTT state_topic。
- * @note  使其他订阅者（如 Home Assistant）也能看到 HTTP/WS 发起的命令结果；
- *        由配置 always_broadcast 控制，且仅在 MQTT 已启用并注册回调时生效。
- */
-static void mqtt_side_broadcast(const char *json)
+static proto_src_t active_transport(void)
 {
     const system_cfg_t *c = config_get();
-    if (!c->mqtt.enabled || !c->mqtt.always_broadcast || !s_senders[PROTO_SRC_MQTT].cb) return;
-    reply_route_t r = { .src = PROTO_SRC_MQTT };
-    strncpy(r.reply_to, c->mqtt.state_topic, sizeof(r.reply_to) - 1);
-    deliver(&r, json);
+    if (c->mqtt.enabled) return PROTO_SRC_MQTT;
+    if (c->tcp.enabled) return PROTO_SRC_TCP;
+    if (c->ws.enabled && c->ws.mode == WS_MODE_SERVER) return PROTO_SRC_WS;
+    return PROTO_SRC_HTTP;
 }
 
-/* 最终结果回投：原通道 + 可选 MQTT 广播；HTTP 走同步等待，不回投 */
+static void broadcast_active(const char *json)
+{
+    proto_src_t src = active_transport();
+    if (s_bcast[src]) s_bcast[src](json);
+}
+
 /**
- * @brief 最终结果回投：原通道 + 可选 MQTT 广播。
- * @note  HTTP 走同步响应体，不做回投；原通道已是 MQTT 时不再重复广播。
+ * @brief 命令结果回投到发起命令的传输通道。
+ * @note HTTP 文本请求通过主动状态事件发送到当前选定的通信通道。
  */
 static void deliver_result(const reply_route_t *route, const char *json)
 {
     if (route->src != PROTO_SRC_HTTP) deliver(route, json);
-    if (route->src != PROTO_SRC_MQTT) mqtt_side_broadcast(json);
 }
 
 /** @brief 命中幂等缓存时返回应答副本，调用方 free */
@@ -357,7 +353,8 @@ static char *handle_cmd(cmd_envelope_t *env)
             return make_error(4001, id, "no target could be executed");
         }
         relay_point_t pts[RELAY_MAX_CH];
-        int np = collect_points(chs, n, pts);
+        int np = env->route.src == PROTO_SRC_HTTP && env->route.text_mode
+                 ? collect_points(NULL, 0, pts) : collect_points(chs, n, pts);
         return make_state(PROTO_EV_EXEC, id, is_pulse ? "pulse" : cause,
                           cJSON_GetArraySize(failed) ? "partial" : "ok",
                           pts, np, failed, http_downgrade);
@@ -392,8 +389,19 @@ static char *handle_cmd(cmd_envelope_t *env)
  */
 static void relay_task(void *arg)
 {
+    TaskHandle_t startup_task = arg;
+    esp_err_t init_err = relay_driver_init();
+    xTaskNotify(startup_task, (uint32_t)init_err, eSetValueWithOverwrite);
+    if (init_err != ESP_OK) {
+        vTaskDelete(NULL);
+        return;
+    }
     cmd_envelope_t env;
     while (xQueueReceive(s_queue, &env, portMAX_DELAY) == pdTRUE) {
+        if (!env.root) {
+            relay_driver_update_cfg();
+            continue;
+        }
         uint32_t rev0 = relay_driver_rev();
         char *out = handle_cmd(&env);
         if (!out) out = make_error(5001, NULL, NULL);
@@ -402,20 +410,26 @@ static void relay_task(void *arg)
             cJSON_IsString(cJSON_GetObjectItemCaseSensitive(env.root, "id"))
                 ? cJSON_GetObjectItemCaseSensitive(env.root, "id")->valuestring : "unknown", out);
 
+        bool changed = relay_driver_rev() != rev0;
+        bool http_text = env.route.src == PROTO_SRC_HTTP && env.route.text_mode;
         if (env.sync) {
-            mqtt_side_broadcast(out);   /* HTTP 命令结果也广播到 state_topic */
             if (env.out_json) *env.out_json = out;
             else free(out);
             if (env.done_sem) xSemaphoreGive((SemaphoreHandle_t)env.done_sem);
+        } else if (http_text) {
+            broadcast_active(out);
+            free(out);
         } else {
             deliver_result(&env.route, out);
             free(out);
         }
         cJSON_Delete(env.root);
 
-        /* rev 变化说明真有物理动作；按配置向所有监听者上报 event:change */
-        if (relay_driver_rev() != rev0 && config_get()->relay.report_change)
+        /* 外部命令已携带执行结果，HTTP 入队命令需主动回传当前通道状态。 */
+        if (changed && !http_text &&
+            ((env.route.src == PROTO_SRC_HTTP && !env.sync) || env.route.src != active_transport()))
             proto_broadcast_event(PROTO_EV_CHANGE, "cmd", NULL, 0);
+        if (changed) relay_driver_schedule_save();
     }
 }
 
@@ -427,9 +441,19 @@ esp_err_t proto_core_init(void)
     snprintf(s_dev, sizeof(s_dev), "fengyindong0001");
     s_queue = xQueueCreate(RELAY_QUEUE_LEN, sizeof(cmd_envelope_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(relay_task, "relay", 6144, NULL, 5, NULL) != pdPASS) return ESP_ERR_NO_MEM;
+    if (xTaskCreate(relay_task, "relay", 6144, xTaskGetCurrentTaskHandle(), 5, NULL) != pdPASS)
+        return ESP_ERR_NO_MEM;
+    uint32_t init_result;
+    xTaskNotifyWait(0, 0, &init_result, portMAX_DELAY);
+    if (init_result != ESP_OK) return (esp_err_t)init_result;
     ESP_LOGI(TAG, "归一化层就绪 dev=%s proto=v%d", s_dev, RELAY_PROTO_VER);
     return ESP_OK;
+}
+
+esp_err_t proto_request_relay_reconfigure(void)
+{
+    cmd_envelope_t env = {0};
+    return xQueueSend(s_queue, &env, portMAX_DELAY) == pdTRUE ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t proto_register_sender(proto_src_t src, proto_send_cb cb, void *user)
@@ -440,10 +464,11 @@ esp_err_t proto_register_sender(proto_src_t src, proto_send_cb cb, void *user)
     return ESP_OK;
 }
 
-esp_err_t proto_register_broadcast(proto_broadcast_cb cb)
+esp_err_t proto_register_broadcast(proto_src_t src, proto_broadcast_cb cb)
 {
-    if (s_bcast_n >= (int)(sizeof(s_bcast) / sizeof(s_bcast[0]))) return ESP_ERR_NO_MEM;
-    s_bcast[s_bcast_n++] = cb;
+    if ((int)src < PROTO_SRC_MQTT || (int)src > PROTO_SRC_TCP || !cb)
+        return ESP_ERR_INVALID_ARG;
+    s_bcast[src] = cb;
     return ESP_OK;
 }
 
@@ -506,9 +531,7 @@ esp_err_t proto_broadcast_event(proto_event_t ev, const char *cause, const uint8
     relay_point_t pts[RELAY_MAX_CH];
     int np = collect_points(chs, n, pts);
     char *s = make_state(ev, NULL, cause, "ok", pts, np, NULL, false);
-    broadcast_all(s);   /* WS 客户端 / SSE 订阅者 */
-    /* 命令引起的状态变化，MQTT 侧已由 mqtt_side_broadcast 发过应答，避免重复 */
-    if (cause && strcmp(cause, "cmd") != 0) mqtt_side_broadcast(s);
+    broadcast_active(s);
     free(s);
     return ESP_OK;
 }
@@ -536,6 +559,123 @@ char *proto_build_hello(void)
     cJSON *arr = cJSON_CreateStringArray(caps, 9);
     cJSON_AddItemToObject(o, "capabilities", arr);
     return dump(o);
+}
+
+static int text_channel(const char *s)
+{
+    if (!s || !*s) return -1;
+    if ((s[0] == 'X' || s[0] == 'x') && s[1]) s++;
+    char *end = NULL;
+    long n = strtol(s, &end, 10);
+    return (end && *end == 0 && n >= 1 && n <= RELAY_MAX_CH) ? (int)n : -1;
+}
+
+static void text_error(char *err, size_t n, const char *msg)
+{
+    if (err && n) snprintf(err, n, "%s", msg);
+}
+
+cJSON *proto_text_command(const char *line, char *err, size_t errlen)
+{
+    if (err && errlen) err[0] = 0;
+    if (!line) { text_error(err, errlen, "empty command"); return NULL; }
+    char buf[128] = {0};
+    size_t len = strlen(line);
+    while (len && isspace((unsigned char)line[len - 1])) len--;
+    while (*line && isspace((unsigned char)*line)) { line++; len--; }
+    if (!len || len >= sizeof(buf)) { text_error(err, errlen, "command too long"); return NULL; }
+    memcpy(buf, line, len); buf[len] = 0;
+    char a[24] = {0}, b[24] = {0}, c[24] = {0};
+    int count = sscanf(buf, "%23s %23s %23s", a, b, c);
+    if (count < 1) { text_error(err, errlen, "empty command"); return NULL; }
+    for (char *p = a; *p; p++) *p = (char)toupper((unsigned char)*p);
+    for (char *p = b; *p; p++) *p = (char)toupper((unsigned char)*p);
+    for (char *p = c; *p; p++) *p = (char)toupper((unsigned char)*p);
+
+    const char *action = NULL;
+    const char *channel = NULL;
+    const char *value = NULL;
+    uint32_t pulse_ms = 0;
+    if (!strcmp(a, "PING")) action = "ping";
+    else if (!strcmp(a, "GET")) { action = "get"; channel = count >= 2 ? b : NULL; }
+    else if (!strcmp(a, "SET") && count >= 3) { action = "set"; channel = b; value = c; }
+    else if (!strcmp(a, "ALL") && count >= 2) { action = "set"; channel = "ALL"; value = b; }
+    else if ((!strcmp(a, "ON") || !strcmp(a, "OFF") || !strcmp(a, "TOGGLE")) && count >= 2) {
+        action = "set"; channel = b; value = a;
+    } else if (!strcmp(a, "PULSE") && count >= 3) {
+        action = "pulse"; channel = b; pulse_ms = (uint32_t)strtoul(c, NULL, 10);
+        if (pulse_ms < 50 || pulse_ms > 60000) { text_error(err, errlen, "pulse milliseconds must be 50..60000"); return NULL; }
+    } else { text_error(err, errlen, "use SET X1 ON, ALL OFF, GET, PULSE X1 500, or PING"); return NULL; }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *targets = NULL;
+    char id[RELAY_CMD_ID_LEN];
+    snprintf(id, sizeof(id), "txt-%llu", (unsigned long long)esp_timer_get_time());
+    cJSON_AddNumberToObject(root, "v", RELAY_PROTO_VER);
+    cJSON_AddStringToObject(root, "type", "cmd");
+    cJSON_AddStringToObject(root, "id", id);
+    cJSON_AddStringToObject(root, "action", action);
+    cJSON_AddStringToObject(root, "ack_mode", "final");
+    if (!strcmp(action, "set") || !strcmp(action, "pulse") || channel) {
+        targets = cJSON_AddArrayToObject(root, "targets");
+        if (channel && (!strcmp(channel, "ALL") || !strcmp(channel, "*"))) {
+            if (!strcmp(action, "get")) { cJSON_Delete(root); text_error(err, errlen, "GET ALL is just GET"); return NULL; }
+            for (int i = 1; i <= config_get()->relay.count; i++) {
+                cJSON *t = cJSON_CreateObject(); cJSON_AddNumberToObject(t, "ch", i);
+                if (!strcmp(action, "set")) cJSON_AddStringToObject(t, "value", !strcmp(value, "ON") ? "on" : !strcmp(value, "OFF") ? "off" : "toggle");
+                else cJSON_AddNumberToObject(t, "ms", pulse_ms);
+                cJSON_AddItemToArray(targets, t);
+            }
+        } else {
+            int ch = text_channel(channel);
+            if (ch < 1 || ch > config_get()->relay.count) { cJSON_Delete(root); text_error(err, errlen, "channel must be X1..X8"); return NULL; }
+            cJSON *t = cJSON_CreateObject(); cJSON_AddNumberToObject(t, "ch", ch);
+            if (!strcmp(action, "set")) {
+                if (strcmp(value, "ON") && strcmp(value, "OFF") && strcmp(value, "TOGGLE")) { cJSON_Delete(root); text_error(err, errlen, "value must be ON, OFF, or TOGGLE"); return NULL; }
+                cJSON_AddStringToObject(t, "value", !strcmp(value, "ON") ? "on" : !strcmp(value, "OFF") ? "off" : "toggle");
+            } else if (!strcmp(action, "pulse")) cJSON_AddNumberToObject(t, "ms", pulse_ms);
+            cJSON_AddItemToArray(targets, t);
+        }
+    }
+    return root;
+}
+
+char *proto_text_response(const char *json)
+{
+    cJSON *root = json ? cJSON_Parse(json) : NULL;
+    if (!root) return strdup("ERR 5001 invalid response");
+    char *out = calloc(1, 640);
+    if (!out) { cJSON_Delete(root); return NULL; }
+    cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    if (cJSON_IsString(type) && !strcmp(type->valuestring, "error")) {
+        cJSON *code = cJSON_GetObjectItemCaseSensitive(root, "code");
+        cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "message");
+        snprintf(out, 640, "ERR %d %s", cJSON_IsNumber(code) ? code->valueint : 5001, cJSON_IsString(msg) ? msg->valuestring : "error");
+    } else if (cJSON_IsString(type) && !strcmp(type->valuestring, "state")) {
+        cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "result");
+        cJSON *rev = cJSON_GetObjectItemCaseSensitive(root, "rev");
+        int used = snprintf(out, 640, "OK %s rev=%u", cJSON_IsString(result) ? result->valuestring : "STATE", (unsigned)(cJSON_IsNumber(rev) ? rev->valueint : 0));
+        cJSON *channels = cJSON_GetObjectItemCaseSensitive(root, "channels"); cJSON *p = NULL;
+        cJSON_ArrayForEach(p, channels) {
+            cJSON *ch = cJSON_GetObjectItemCaseSensitive(p, "ch"); cJSON *v = cJSON_GetObjectItemCaseSensitive(p, "value");
+            if (cJSON_IsNumber(ch) && cJSON_IsString(v) && used < 580) used += snprintf(out + used, 640 - used, " X%d=%s", ch->valueint, v->valuestring);
+        }
+    } else if (cJSON_IsString(type) && !strcmp(type->valuestring, "hello")) {
+        cJSON *dev = cJSON_GetObjectItemCaseSensitive(root, "dev");
+        cJSON *fw = cJSON_GetObjectItemCaseSensitive(root, "fw");
+        cJSON *channels = cJSON_GetObjectItemCaseSensitive(root, "channels");
+        snprintf(out, 640, "READY dev=%s fw=%s channels=%d",
+                 cJSON_IsString(dev) ? dev->valuestring : proto_dev_id(),
+                 cJSON_IsString(fw) ? fw->valuestring : RELAY_FW_VER,
+                 cJSON_IsNumber(channels) ? channels->valueint : config_get()->relay.count);
+    } else if (cJSON_IsString(type) && !strcmp(type->valuestring, "ack")) {
+        cJSON *phase = cJSON_GetObjectItemCaseSensitive(root, "phase");
+        snprintf(out, 640, "ACK %s", cJSON_IsString(phase) ? phase->valuestring : "accepted");
+    } else {
+        snprintf(out, 640, "OK");
+    }
+    cJSON_Delete(root);
+    return out;
 }
 
 /* 点动结束：定时器回调投递一条内部 off 命令，仍由 relay 任务执行 GPIO */

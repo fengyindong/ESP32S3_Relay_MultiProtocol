@@ -28,12 +28,14 @@ extern "C" {
  * @note  必须在三个适配器启动之前调用（适配器会注册发送回调）。
  */
 esp_err_t proto_core_init(void);
+/** @brief 将 GPIO 热更新放入 relay 命令队列。 */
+esp_err_t proto_request_relay_reconfigure(void);
 
 /** @brief 适配器注册"按路由发送"回调（src 同时作为注册表下标 1..3）。 */
 esp_err_t proto_register_sender(proto_src_t src, proto_send_cb cb, void *user);
 
 /** @brief 适配器注册"广播"回调，最多 4 个（WS 客户端 / SSE 队列）。 */
-esp_err_t proto_register_broadcast(proto_broadcast_cb cb);
+esp_err_t proto_register_broadcast(proto_src_t src, proto_broadcast_cb cb);
 
 /**
  * @brief 异步投递命令（MQTT / WS 使用），响应由回调异步发出。
@@ -50,6 +52,8 @@ esp_err_t proto_submit(cmd_envelope_t *env);
  * @note  等待上限 5 秒；超时的结果容器故意不释放，因 relay 任务仍持有指针。
  */
 esp_err_t proto_submit_sync(cmd_envelope_t *env, char **out_json);
+cJSON *proto_text_command(const char *line, char *err, size_t errlen);
+char *proto_text_response(const char *json);
 
 /**
  * @brief 主动上报一次 state 消息（boot / change / periodic / snapshot）。

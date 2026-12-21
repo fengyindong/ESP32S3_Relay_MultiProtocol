@@ -25,6 +25,12 @@ static system_cfg_t s_cfg;
 static nvs_handle_t s_nvs;
 static SemaphoreHandle_t s_lock;
 
+static int enabled_external_transports(const system_cfg_t *c)
+{
+    return (c->mqtt.enabled ? 1 : 0) + (c->tcp.enabled ? 1 : 0) +
+           (c->ws.enabled ? 1 : 0);
+}
+
 /**
  * @brief 出厂默认配置。
  * @note  WiFi ssid 留空是刻意为之：net_manager 据此判断为"未配网"并开启 SoftAP 热点。
@@ -53,7 +59,7 @@ static void set_defaults(void)
     s_cfg.mqtt.qos = 1;
     s_cfg.mqtt.always_broadcast = true;
 
-    s_cfg.ws.enabled = true;
+    s_cfg.ws.enabled = false;
     s_cfg.ws.mode = WS_MODE_SERVER;
     strncpy(s_cfg.ws.uri, "ws://192.168.1.10:9000/ws", sizeof(s_cfg.ws.uri) - 1);
     strncpy(s_cfg.ws.path, "/ws", sizeof(s_cfg.ws.path) - 1);
@@ -138,6 +144,16 @@ esp_err_t config_store_init(void)
     size_t len = sizeof(s_cfg);
     if (nvs_get_blob(s_nvs, "config", &s_cfg, &len) == ESP_OK &&
         s_cfg.cfg_ver == 3 && len == sizeof(s_cfg)) {
+        if (enabled_external_transports(&s_cfg) > 1) {
+            ESP_LOGW(TAG, "检测到多个通信通道已启用，按 MQTT、TCP、WebSocket 顺序保留一个");
+            if (s_cfg.mqtt.enabled) {
+                s_cfg.tcp.enabled = false;
+                s_cfg.ws.enabled = false;
+            } else if (s_cfg.tcp.enabled) {
+                s_cfg.ws.enabled = false;
+            }
+            ESP_ERROR_CHECK(config_save());
+        }
         ESP_LOGI(TAG, "配置已从 NVS 载入");
     } else {
         ESP_LOGW(TAG, "无有效配置，使用默认值（首次启动进入 AP 配网）");
@@ -319,6 +335,10 @@ esp_err_t config_apply_patch(cJSON *patch, char *err, size_t errlen)
         next.tcp.keepalive_s < 0 || next.tcp.keepalive_s > 3600 ||
         strlen(next.tcp.host) >= sizeof(next.tcp.host)) {
         snprintf(err, errlen, "tcp 端口/重连间隔/心跳/主机地址不合法"); return ESP_ERR_INVALID_ARG;
+    }
+    if (enabled_external_transports(&next) > 1) {
+        snprintf(err, errlen, "MQTT、TCP 和 WebSocket 只能启用一个通信通道");
+        return ESP_ERR_INVALID_ARG;
     }
     if (next.offline_reboot_min < 0 || next.offline_reboot_min > 1440) {
         snprintf(err, errlen, "断网重启阈值必须在 0..1440 分钟"); return ESP_ERR_INVALID_ARG;

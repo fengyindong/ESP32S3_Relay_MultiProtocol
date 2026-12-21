@@ -135,6 +135,7 @@ static void start_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
     apply_ip_mode();
+    NET_TRY(esp_wifi_set_ps(WIFI_PS_NONE), "wifi_set_ps");
     ESP_ERROR_CHECK(esp_wifi_connect());
     ESP_LOGI(TAG, "连接 WiFi: %s", w->ssid);
 }

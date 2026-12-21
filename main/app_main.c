@@ -33,9 +33,8 @@ void app_main(void)
 
     ESP_ERROR_CHECK(config_store_init());
     ESP_ERROR_CHECK(auth_init());
-    ESP_ERROR_CHECK(relay_driver_init());
-    ESP_ERROR_CHECK(net_manager_init());
     ESP_ERROR_CHECK(proto_core_init());
+    ESP_ERROR_CHECK(net_manager_init());
     ESP_ERROR_CHECK(http_adapter_start());
     ESP_ERROR_CHECK(ws_adapter_start(http_adapter_server_handle()));
     ESP_ERROR_CHECK(mqtt_adapter_start());

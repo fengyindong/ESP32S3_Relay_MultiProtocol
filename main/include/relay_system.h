@@ -67,7 +67,8 @@ extern "C" {
 typedef enum {
     PROTO_SRC_MQTT = 1,
     PROTO_SRC_WS   = 2,
-    PROTO_SRC_HTTP = 3
+    PROTO_SRC_HTTP = 3,
+    PROTO_SRC_TCP  = 4
 } proto_src_t;
 
 /** WebSocket 工作模式：设备内嵌服务端（浏览器直连）或设备作为客户端外连 */
@@ -99,6 +100,7 @@ typedef struct {
     proto_src_t src;                        /**< 来源通道，决定调用哪个发送回调 */
     void       *reply_ctx;                  /**< MQTT:NULL / WS:(void*)fd / HTTP:NULL */
     char        reply_to[RELAY_TOPIC_LEN];  /**< 应答目标；MQTT 为 state_topic，其余留空 */
+    bool         text_mode;
 } reply_route_t;
 
 /**
@@ -152,7 +154,7 @@ typedef struct {
     char cmd_topic[RELAY_TOPIC_LEN];    /**< 订阅：接收下行命令 */
     char state_topic[RELAY_TOPIC_LEN];  /**< 发布：上行状态与应答 */
     int  qos;
-    bool retain, always_broadcast;      /**< always_broadcast：把别的通道的命令结果也广播到 state_topic */
+    bool retain, always_broadcast;      /**< 兼容旧配置字段，传输广播由当前选定通道决定 */
 } mqtt_cfg_t;
 
 /** WebSocket 适配器配置；mode=server 时 path 为设备内嵌端点 */

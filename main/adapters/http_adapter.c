@@ -215,7 +215,7 @@ static esp_err_t config_post_handler(httpd_req_t *req)
                        (memcmp(&oi, &after->ip,   sizeof(oi)) != 0);
     bool restart_http = (memcmp(&oh, &after->http, sizeof(oh)) != 0) ||
                         (memcmp(&os, &after->ws,   sizeof(os)) != 0);
-    if (memcmp(&orr, &after->relay, sizeof(orr)) != 0) relay_driver_update_cfg();
+    if (memcmp(&orr, &after->relay, sizeof(orr)) != 0) proto_request_relay_reconfigure();
     if (memcmp(&om,  &after->mqtt,  sizeof(om))  != 0) mqtt_adapter_restart();
     if (net_changed) net_manager_request_reconfigure();
     cJSON_Delete(patch);
@@ -401,7 +401,7 @@ esp_err_t http_adapter_start(void)
     REG(h->events_path, HTTP_GET,  sse_handler);
 
     proto_register_sender(PROTO_SRC_HTTP, http_adapter_send, NULL);
-    proto_register_broadcast(http_adapter_sse_push);
+    proto_register_broadcast(PROTO_SRC_HTTP, http_adapter_sse_push);
     char ip[16]; net_manager_ip(ip, sizeof(ip));
     ESP_LOGI(TAG, "HTTP 服务器启动: http://%s/  (命令端点 %s)", ip, h->cmd_path);
     return ESP_OK;

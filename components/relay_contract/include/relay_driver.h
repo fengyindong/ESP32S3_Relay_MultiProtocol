@@ -45,6 +45,8 @@ uint32_t relay_driver_rev(void);
 
 /** @brief 配置热更新后重新配置 GPIO 并强制重写全部引脚。 */
 esp_err_t relay_driver_update_cfg(void);
+/** @brief 将本批状态快照交给后台 NVS 任务。仅由 relay 任务调用。 */
+void relay_driver_schedule_save(void);
 
 #ifdef __cplusplus
 }

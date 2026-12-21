@@ -54,6 +54,14 @@ static esp_err_t send_frame(int fd, const char *json)
 static esp_err_t ws_handler(httpd_req_t *req)
 {
     int fd = httpd_req_to_sockfd(req);
+    const system_cfg_t *cfg = config_get();
+    if (!cfg->ws.enabled || cfg->mqtt.enabled || cfg->tcp.enabled) {
+        if (req->method == HTTP_GET) {
+            httpd_resp_set_status(req, "503 Service Unavailable");
+            return httpd_resp_sendstr(req, "WebSocket transport is disabled");
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
     if (req->method == HTTP_GET) {          /* GET 阶段 = WebSocket 握手完成 */
         add_fd(fd);
         char *hello = proto_build_hello();
@@ -130,7 +138,7 @@ esp_err_t ws_adapter_start(httpd_handle_t server)
     };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uri));
     proto_register_sender(PROTO_SRC_WS, ws_adapter_send, NULL);
-    proto_register_broadcast(ws_adapter_broadcast);
+    proto_register_broadcast(PROTO_SRC_WS, ws_adapter_broadcast);
     ESP_LOGI(TAG, "WS 端点: ws://<ip>%s", c->path);
     return ESP_OK;
 }

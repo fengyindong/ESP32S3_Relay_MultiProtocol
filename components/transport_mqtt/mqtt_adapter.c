@@ -80,6 +80,13 @@ void mqtt_adapter_send(const reply_route_t *route, const char *json, size_t len,
     esp_mqtt_client_publish(s_client, topic, json, (int)len, c->qos, c->retain);
 }
 
+static void mqtt_adapter_broadcast(const char *json)
+{
+    if (!s_client || !config_get()->mqtt.enabled) return;
+    const mqtt_cfg_t *c = &config_get()->mqtt;
+    esp_mqtt_client_publish(s_client, c->state_topic, json, 0, c->qos, c->retain);
+}
+
 /**
  * @brief 按配置初始化并启动 MQTT 客户端，注册发送回调。
  * @note  v6.1 的 esp_mqtt_client_config_t 使用嵌套字段
@@ -98,6 +105,7 @@ esp_err_t mqtt_adapter_start(void)
     ESP_ERROR_CHECK(esp_mqtt_client_register_event(s_client, MQTT_EVENT_ANY, mqtt_event_handler, NULL));
     ESP_ERROR_CHECK(esp_mqtt_client_start(s_client));
     proto_register_sender(PROTO_SRC_MQTT, mqtt_adapter_send, NULL);
+    proto_register_broadcast(PROTO_SRC_MQTT, mqtt_adapter_broadcast);
     ESP_LOGI(TAG, "MQTT 适配器启动: %s", c->uri);
     return ESP_OK;
 }

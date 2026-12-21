@@ -8,8 +8,7 @@
  *                 /api/reboot , /api/wifi/scan
  *   - 协议数据面：cmd_path(POST 命令) , state_path(GET 快照)
  *   - 主动上报：events_path(GET SSE)
- * 命令端点不解析协议：读出 body → cJSON_Parse → proto_submit_sync → 直接把统一
- * JSON 作为响应体发回，与 MQTT/WS 走的是同一份协议。
+ * 文本命令解析后异步入队并返回 QUEUED；兼容的 JSON 请求保留同步结果。
  */
 /* 层间契约：只引入本模块依赖的头文件 */
 #include "relay_system.h"
@@ -17,7 +16,6 @@
 #include "config_store.h"
 #include "auth.h"
 #include "relay_proto.h"
-#include "relay_driver.h"
 #include "net_manager.h"
 #include "web_ui.h"
 #include "sdkconfig.h"
@@ -30,6 +28,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "lwip/sockets.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -38,6 +38,8 @@ static const char *TAG = "http_ad";
 /* httpd 实例由本适配器创建，WS 适配器通过 http_adapter_server_handle() 复用 */
 static httpd_handle_t s_server;
 static QueueHandle_t s_sse;
+static QueueHandle_t s_sse_requests;
+static SemaphoreHandle_t s_sse_slot;
 
 /**
  * @brief 按 content_len 读完请求体，返回 NUL 结尾的堆缓冲区。
@@ -221,7 +223,7 @@ static esp_err_t config_post_handler(httpd_req_t *req)
                        (memcmp(&oi, &after->ip,   sizeof(oi)) != 0);
     bool restart_http = (memcmp(&oh, &after->http, sizeof(oh)) != 0) ||
                         (memcmp(&os, &after->ws,   sizeof(os)) != 0);
-    if (memcmp(&orr, &after->relay, sizeof(orr)) != 0) relay_driver_update_cfg();
+    if (memcmp(&orr, &after->relay, sizeof(orr)) != 0) proto_request_relay_reconfigure();
     if (memcmp(&om,  &after->mqtt,  sizeof(om))  != 0) mqtt_adapter_restart();
     if (memcmp(&ot,  &after->tcp,   sizeof(ot))  != 0) tcp_adapter_restart();
     if (net_changed) net_manager_request_reconfigure();
@@ -381,7 +383,7 @@ static esp_err_t status_handler(httpd_req_t *req)
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     char macstr[18] = {0};
-    snprintf(macstr, sizeof(macstr), "%02x%02x%02x%02x%02x%02x",
+    snprintf(macstr, sizeof(macstr), "%02x:%02x:%02x:%02x:%02x:%02x",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     cJSON_AddStringToObject(r, "mac", macstr);
     cJSON_AddNumberToObject(r, "channels", config_get()->relay.count);
@@ -393,16 +395,39 @@ static esp_err_t status_handler(httpd_req_t *req)
     return send_json(req, 200, dump_and_delete(r));
 }
 
-/* 统一协议命令入口：POST body = cmd JSON，响应体 = state/error JSON */
 /**
- * @brief 统一协议命令入口：POST body = cmd JSON，响应体 = state/error JSON。
- * @note  HTTP 需要请求-响应配对，故走 proto_submit_sync；执行仍在 relay 任务中完成。
+ * @brief 文本模式即刻确认入队，旧 JSON 模式等待 state/error 应答。
+ * @note  两种模式都由 relay 任务执行。
  */
 static esp_err_t relay_cmd_handler(httpd_req_t *req)
 {
     if (config_get()->http.require_token && !guard(req)) return ESP_OK;
     char *body = read_body(req);
     if (!body) return send_json(req, 400, proto_error_json(1006, NULL, "body too large or empty"));
+    char content_type[64] = {0};
+    bool text_mode = httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) == ESP_OK &&
+                     strncmp(content_type, "text/plain", 10) == 0;
+    if (text_mode) {
+        char err[128] = {0};
+        cJSON *text_root = proto_text_command(body, err, sizeof(err));
+        free(body);
+        if (!text_root) {
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, err[0] ? err : "ERR 1001 invalid command\n");
+        }
+        cmd_envelope_t text_env = {0};
+        text_env.route.src = PROTO_SRC_HTTP;
+        text_env.route.text_mode = true;
+        text_env.root = text_root;
+        if (proto_submit(&text_env) != ESP_OK) {
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            httpd_resp_set_status(req, "503 Service Unavailable");
+            return httpd_resp_sendstr(req, "ERR 4004 command queue full\n");
+        }
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        return httpd_resp_sendstr(req, "QUEUED\n");
+    }
     cJSON *root = cJSON_Parse(body);
     free(body);
     if (!root) return send_json(req, 400, proto_error_json(1001, NULL, "check JSON syntax"));
@@ -421,44 +446,70 @@ static esp_err_t state_handler(httpd_req_t *req)
     return send_json(req, 200, proto_build_snapshot(PROTO_EV_SNAPSHOT, NULL, "http"));
 }
 
-/* SSE：主动上报通道，长连接 30 秒后由前端自动重连 */
-/**
- * @brief SSE 长连接：先发 hello，再循环消费广播队列并发送 data 帧。
- * @note  每 500ms 发一次注释行保活，约 30 秒后主动断开由前端 EventSource 自动重连；
- *        这样既能实时推送，又不会长期占用 httpd 的工作线程槽位。
- */
-static esp_err_t sse_handler(httpd_req_t *req)
+/** @brief 在 HTTP 服务任务内更新 SSE socket 的 LRU 计数。 */
+static void sse_touch_lru(void *arg)
 {
+    httpd_sess_update_lru_counter(s_server, (int)(intptr_t)arg);
+}
+
+/** @brief 在独立任务中发送 SSE 帧，最长 30 秒后由浏览器重连。 */
+static void sse_stream(httpd_req_t *req)
+{
+    int fd = httpd_req_to_sockfd(req);
     httpd_resp_set_type(req, "text/event-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    httpd_resp_send_chunk(req, "retry: 3000\n\n", 13);
+    if (httpd_resp_sendstr_chunk(req, "retry: 3000\n\n") != ESP_OK) return;
     char *hello = proto_build_hello();
     if (hello) {
-        char *line = malloc(strlen(hello) + 16);
-        if (line) {
-            int n = snprintf(line, strlen(hello) + 16, "data: %s\n\n", hello);
-            httpd_resp_send_chunk(req, line, n);
-            free(line);
-        }
+        esp_err_t err = httpd_resp_sendstr_chunk(req, "data: ");
+        if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, hello);
         free(hello);
+        if (err != ESP_OK || httpd_resp_sendstr_chunk(req, "\n\n") != ESP_OK) return;
     }
-    /* 约 30 秒后主动断开，由前端 EventSource 自动重连 */
-    for (int i = 0; i < (30000 / CONFIG_RELAY_HTTP_SSE_KEEPALIVE_MS); i++) {
+
+    const int64_t deadline = esp_timer_get_time() + 30000000;
+    while (esp_timer_get_time() < deadline) {
         char *msg = NULL;
-        while (xQueueReceive(s_sse, &msg, 0) == pdTRUE) {
-            char *line = malloc(strlen(msg) + 16);
-            if (line) {
-                int n = snprintf(line, strlen(msg) + 16, "data: %s\n\n", msg);
-                if (httpd_resp_send_chunk(req, line, n) != ESP_OK) { free(line); free(msg); goto done; }
-                free(line);
-            }
+        if (xQueueReceive(s_sse, &msg, pdMS_TO_TICKS(CONFIG_RELAY_HTTP_SSE_KEEPALIVE_MS)) == pdTRUE) {
+            esp_err_t err = httpd_resp_sendstr_chunk(req, "data: ");
+            if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, msg);
             free(msg);
+            if (err != ESP_OK || httpd_resp_sendstr_chunk(req, "\n\n") != ESP_OK) return;
+        } else if (httpd_resp_sendstr_chunk(req, ": ka\n\n") != ESP_OK) {
+            return;
         }
-        if (httpd_resp_send_chunk(req, ": ka\n\n", 6) != ESP_OK) break;
-        vTaskDelay(pdMS_TO_TICKS(CONFIG_RELAY_HTTP_SSE_KEEPALIVE_MS));
+        httpd_queue_work(req->handle, sse_touch_lru, (void *)(intptr_t)fd);
     }
-done:
     httpd_resp_send_chunk(req, NULL, 0);
+}
+
+/** @brief 消费异步 SSE 请求，结束后归还 httpd 的会话。 */
+static void sse_task(void *arg)
+{
+    httpd_req_t *req;
+    while (xQueueReceive(s_sse_requests, &req, portMAX_DELAY) == pdTRUE) {
+        sse_stream(req);
+        httpd_req_async_handler_complete(req);
+        xSemaphoreGive(s_sse_slot);
+    }
+    vTaskDelete(NULL);
+}
+
+/** @brief 移交 SSE 长连接，使 HTTP 服务任务能继续处理控制 POST。 */
+static esp_err_t sse_handler(httpd_req_t *req)
+{
+    if (xSemaphoreTake(s_sse_slot, 0) != pdTRUE) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "SSE subscriber already connected");
+    }
+    httpd_req_t *async_req;
+    esp_err_t err = httpd_req_async_handler_begin(req, &async_req);
+    if (err != ESP_OK) {
+        xSemaphoreGive(s_sse_slot);
+        return err;
+    }
+    /* 槽位只允许一个订阅者，故请求队列此时必为空。 */
+    xQueueOverwrite(s_sse_requests, &async_req);
     return ESP_OK;
 }
 
@@ -498,6 +549,15 @@ void http_adapter_send(const reply_route_t *r, const char *j, size_t l, void *u)
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &u)); \
 } while (0)
 
+/** @brief 新连接关闭 Nagle，适用于常规响应和 SSE 小包。 */
+static esp_err_t http_socket_open(httpd_handle_t server, int fd)
+{
+    int enable = 1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable)) != 0)
+        ESP_LOGW(TAG, "Failed to set TCP_NODELAY on socket %d", fd);
+    return ESP_OK;
+}
+
 /**
  * @brief 创建 SSE 队列、启动 httpd、注册全部 URI，并注册发送/广播回调。
  * @note  路径取自配置，因此 cmd/state/events 端点可在控制台自定义。
@@ -505,10 +565,19 @@ void http_adapter_send(const reply_route_t *r, const char *j, size_t l, void *u)
 esp_err_t http_adapter_start(void)
 {
     s_sse = xQueueCreate(16, sizeof(char *));
+    s_sse_requests = xQueueCreate(1, sizeof(httpd_req_t *));
+    s_sse_slot = xSemaphoreCreateBinary();
+    if (!s_sse || !s_sse_requests || !s_sse_slot) return ESP_ERR_NO_MEM;
+    xSemaphoreGive(s_sse_slot);
+    if (xTaskCreate(sse_task, "http_sse", 4096, NULL, 4, NULL) != pdPASS)
+        return ESP_ERR_NO_MEM;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.max_uri_handlers = CONFIG_RELAY_HTTP_MAX_URI_HANDLERS;
-    cfg.stack_size = 10240;
+    cfg.max_open_sockets = CONFIG_LWIP_MAX_SOCKETS >= 16 ? 12 : CONFIG_LWIP_MAX_SOCKETS - 4;
+    cfg.stack_size = 12 * 1024;
     cfg.lru_purge_enable = true;
+    cfg.keep_alive_enable = true;
+    cfg.open_fn = http_socket_open;
     ESP_ERROR_CHECK(httpd_start(&s_server, &cfg));
 
     const http_cfg_t *h = &config_get()->http;
@@ -528,7 +597,7 @@ esp_err_t http_adapter_start(void)
     REG(h->events_path, HTTP_GET,  sse_handler);
 
     proto_register_sender(PROTO_SRC_HTTP, http_adapter_send, NULL);
-    proto_register_broadcast(http_adapter_sse_push);
+    proto_register_broadcast(PROTO_SRC_HTTP, http_adapter_sse_push);
     char ip[16]; net_manager_ip(ip, sizeof(ip));
     ESP_LOGI(TAG, "HTTP 服务器启动: http://%s/  (命令端点 %s)", ip, h->cmd_path);
     return ESP_OK;

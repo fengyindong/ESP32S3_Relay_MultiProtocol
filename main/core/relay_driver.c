@@ -12,35 +12,63 @@
 #include "config_store.h"
 #include "driver/gpio.h"
 #include "nvs.h"
-#include "esp_timer.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include <string.h>
 #include <stdlib.h>
 
 static const char *TAG = "relay_drv";
 static relay_point_t s_points[RELAY_MAX_CH];
-static int64_t s_last_ms[RELAY_MAX_CH];
 static uint32_t s_rev;
 static nvs_handle_t s_nvs;
+static bool s_dirty;
+static QueueHandle_t s_save_queue;
+/* GPIO 执行使用已应用的配置，避免热更新尚未出队时写到新引脚。 */
+static relay_cfg_t s_applied_cfg;
 
-static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+typedef struct {
+    relay_point_t points[RELAY_MAX_CH];
+    uint32_t rev;
+} relay_state_snapshot_t;
 
-/** @brief 把状态数组与 rev 一起写 NVS；每次物理动作后调用，保证掉电可恢复 */
-static void persist(void)
+/** @brief 串行写入快照。等待重试期间，新快照可以覆盖失败的旧快照。 */
+static void relay_save_task(void *arg)
 {
-    nvs_set_blob(s_nvs, "points", s_points, sizeof(s_points));
-    nvs_set_u32(s_nvs, "rev", s_rev);
-    nvs_commit(s_nvs);
+    relay_state_snapshot_t snapshot;
+    while (xQueueReceive(s_save_queue, &snapshot, portMAX_DELAY) == pdTRUE) {
+        for (;;) {
+            esp_err_t err = nvs_set_blob(s_nvs, "points", snapshot.points, sizeof(snapshot.points));
+            if (err == ESP_OK) err = nvs_set_u32(s_nvs, "rev", snapshot.rev);
+            if (err == ESP_OK) err = nvs_commit(s_nvs);
+            if (err == ESP_OK) break;
+            ESP_LOGW(TAG, "Relay state save failed: %s", esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            xQueueReceive(s_save_queue, &snapshot, 0);
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+/** @brief 由 relay 任务在整批执行结束后投递一次最新快照。 */
+void relay_driver_schedule_save(void)
+{
+    if (!s_dirty) return;
+    relay_state_snapshot_t snapshot = { .rev = s_rev };
+    memcpy(snapshot.points, s_points, sizeof(snapshot.points));
+    xQueueOverwrite(s_save_queue, &snapshot);
+    s_dirty = false;
 }
 
 /**
- * @brief 真正写 GPIO 的唯一函数，成功后更新缓存、递增 rev 并持久化。
+ * @brief 写 GPIO，成功后更新缓存、递增 rev 并标记需要保存。
  * @note  active_low 时逻辑值与物理电平相反；值未变且已写过引脚则直接返回，
  *        避免无意义写 NVS 与 rev 抖动。
  */
 static esp_err_t apply_point(uint8_t ch, bool value)
 {
-    const relay_cfg_t *c = &config_get()->relay;
+    const relay_cfg_t *c = &s_applied_cfg;
     if (ch < 1 || ch > c->count) return ESP_ERR_INVALID_ARG;
     int i = ch - 1;
     if (s_points[i].value == value && s_points[i].physical != 0xFF) return ESP_OK;
@@ -50,9 +78,8 @@ static esp_err_t apply_point(uint8_t ch, bool value)
     s_points[i].ch = ch;
     s_points[i].value = value;
     s_points[i].physical = physical;
-    s_last_ms[i] = now_ms();
     s_rev++;
-    persist();
+    s_dirty = true;
     return ESP_OK;
 }
 
@@ -62,7 +89,10 @@ static esp_err_t apply_point(uint8_t ch, bool value)
 esp_err_t relay_driver_init(void)
 {
     ESP_ERROR_CHECK(nvs_open("relay_state", NVS_READWRITE, &s_nvs));
-    const relay_cfg_t *c = &config_get()->relay;
+    s_save_queue = xQueueCreate(1, sizeof(relay_state_snapshot_t));
+    if (!s_save_queue) return ESP_ERR_NO_MEM;
+    s_applied_cfg = config_get()->relay;
+    const relay_cfg_t *c = &s_applied_cfg;
     uint64_t mask = 0;
     for (int i = 0; i < c->count; i++) mask |= (uint64_t)1 << c->gpios[i];
     gpio_config_t io = {
@@ -95,21 +125,22 @@ esp_err_t relay_driver_init(void)
         }
     }
     for (int i = 0; i < c->count; i++) apply_point((uint8_t)(i + 1), s_points[i].value);
+    if (xTaskCreate(relay_save_task, "relay_save", 4096, NULL, 1, NULL) != pdPASS)
+        return ESP_ERR_NO_MEM;
+    relay_driver_schedule_save();
     ESP_LOGI(TAG, "驱动初始化完成: %d 路", c->count);
     return ESP_OK;
 }
 
 /**
- * @brief 执行单通道动作，含最小动作间隔与互锁检查。
- * @return ESP_ERR_INVALID_STATE 表示距上次动作不足 min_interval_ms。
+ * @brief 执行单通道动作并检查互锁；历史 min_interval_ms 字段不阻塞合法切换。
  */
 esp_err_t relay_driver_set(uint8_t ch, uint8_t op)
 {
-    const relay_cfg_t *c = &config_get()->relay;
+    const relay_cfg_t *c = &s_applied_cfg;
     if (ch < 1 || ch > c->count || op > 2) return ESP_ERR_INVALID_ARG;
     int i = ch - 1;
-    /* UI 使用 toggle 时可能在硬件消抖窗口内重复点击；不拒绝合法命令，
-       仅保留 min_interval_ms 作为同值写入的节流参考，避免协议错误 4001。 */
+    /* 不在 GPIO 执行路径拒绝快速点击；这样不会因队列到达间隔触发 4001。 */
 
     bool target = (op == 2) ? !s_points[i].value : (bool)op;
     /* 互锁：打开某路前，自动关闭同组的其它通道（例如正反转继电器不可同时吸合） */
@@ -152,7 +183,8 @@ uint32_t relay_driver_rev(void) { return s_rev; }
  */
 esp_err_t relay_driver_update_cfg(void)
 {
-    const relay_cfg_t *c = &config_get()->relay;
+    s_applied_cfg = config_get()->relay;
+    const relay_cfg_t *c = &s_applied_cfg;
     uint64_t mask = 0;
     for (int i = 0; i < c->count; i++) mask |= (uint64_t)1 << c->gpios[i];
     gpio_config_t io = {
@@ -165,5 +197,6 @@ esp_err_t relay_driver_update_cfg(void)
         s_points[i].physical = 0xFF;   /* 强制重新写引脚 */
         apply_point((uint8_t)(i + 1), s_points[i].value);
     }
+    relay_driver_schedule_save();
     return ESP_OK;
 }

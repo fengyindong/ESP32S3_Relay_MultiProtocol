@@ -8,6 +8,7 @@ idf_component_register(
         esp_http_server
         esp_wifi
         esp_netif
+        lwip
         esp_timer
         esp_system
         web_console

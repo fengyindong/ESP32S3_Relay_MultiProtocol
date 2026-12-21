@@ -1,14 +1,14 @@
 /**
  * @file    tcp_adapter.c
  * @brief   transport_tcp 组件 / TCP Client 管道：设备主动外连远端服务器，
- *          以「一行一条 JSON + \n」的帧格式承载统一 v2 协议。
+ *          以「一行一条文本指令 + \n」的帧格式控制继电器，兼容旧 JSON 行。
  *
  * @section flow 数据流
  * @code
- *   服务器 --(一行 JSON)--> recv --> 按 \n 切帧 --> cJSON_Parse
+ *   服务器 --(一行文本指令)--> recv --> 按 \n 切帧 --> 文本解析
  *        --> cmd_envelope_t{src=PROTO_SRC_TCP} --> proto_submit()
- *   归一化层 --(ack/state/error)--> tcp_adapter_send() --> send(json + "\n")
- *   归一化层 --(主动上报)--> tcp_adapter_broadcast()（受 always_broadcast 控制）
+ *   归一化层 --(结果)--> tcp_adapter_send() --> send(text + "\n")
+ *   归一化层 --(选中 TCP 时状态上报)--> tcp_adapter_broadcast()
  * @endcode
  *
  * @section thread 线程与所有权
@@ -34,6 +34,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <ctype.h>
 #include <errno.h>
 
 static const char *TAG = "tcp_ad";
@@ -76,21 +77,16 @@ static int write_line(const char *json)
     int fd = s_sock;
     if (fd >= 0 && s_connected && json) {
         size_t len = strlen(json);
-        const char *nl = "\n";
-        size_t a = 0, b = 0;
-        while (a < len) {
-            int n = send(fd, json + a, len - a, 0);
+        size_t sent = 0;
+        while (sent < len) {
+            int n = send(fd, json + sent, len - sent, MSG_DONTWAIT);
             if (n <= 0) break;
-            a += (size_t)n;
+            sent += (size_t)n;
         }
-        if (a == len) {
-            while (b < 1) {
-                int n = send(fd, nl + b, 1 - b, 0);
-                if (n <= 0) break;
-                b += (size_t)n;
-            }
+        if (sent == len) {
+            const char newline = '\n';
+            if (send(fd, &newline, 1, MSG_DONTWAIT) == 1) total = (int)(len + 1);
         }
-        if (a == len && b == 1) total = (int)(len + 1);
     }
     xSemaphoreGive(s_lock);
     if (total > 0) s_last_io_ms = now_ms();
@@ -99,19 +95,66 @@ static int write_line(const char *json)
 }
 
 /**
- * @brief 解析一行 JSON 并投递归一化层。
+ * @brief 解析一行文本指令（或兼容 JSON）并投递归一化层。
  * @note  proto_submit 成功后 root 所有权转交 relay 任务，此处不得再释放。
  */
 static void submit_line(char *line)
 {
     if (!line || !*line) return;
     if (line[0] == ':') return;                 /* 协议内注释/心跳行，忽略 */
+    if (line[0] != '{') {
+        char err[128] = {0};
+        cJSON *text_root = proto_text_command(line, err, sizeof(err));
+        if (!text_root) {
+            char response[180];
+            snprintf(response, sizeof(response), "ERR 1001 %s", err[0] ? err : "invalid command");
+            write_line(response);
+            return;
+        }
+        cmd_envelope_t text_env = {0};
+        text_env.route.src = PROTO_SRC_TCP;
+        text_env.route.text_mode = true;
+        text_env.root = text_root;
+        if (proto_submit(&text_env) != ESP_OK) write_line("ERR 4004 command queue full");
+        return;
+    }
     cJSON *root = cJSON_Parse(line);
     if (!root) { ESP_LOGW(TAG, "收到非 JSON 行，忽略"); return; }
     cmd_envelope_t env = {0};
     env.route.src = PROTO_SRC_TCP;              /* 应答回到注册表中的 TCP 回调 */
     env.root = root;
     if (proto_submit(&env) != ESP_OK) ESP_LOGW(TAG, "命令队列满载");
+}
+
+static bool text_channel_complete(const char *channel)
+{
+    if ((channel[0] == 'X') && channel[1]) channel++;
+    if (!*channel) return false;
+    for (const char *p = channel; *p; p++) if (!isdigit((unsigned char)*p)) return false;
+    long n = strtol(channel, NULL, 10);
+    return n >= 1 && n <= RELAY_MAX_CH;
+}
+
+static bool text_command_complete(const char *line)
+{
+    char verb[24] = {0};
+    char target[24] = {0};
+    char value[24] = {0};
+    char extra[2] = {0};
+    int count = sscanf(line, "%23s %23s %23s %1s", verb, target, value, extra);
+    for (char *p = verb; *p; p++) *p = (char)toupper((unsigned char)*p);
+    for (char *p = target; *p; p++) *p = (char)toupper((unsigned char)*p);
+    for (char *p = value; *p; p++) *p = (char)toupper((unsigned char)*p);
+    if (count == 1) return !strcmp(verb, "PING") || !strcmp(verb, "GET");
+    if (count == 2 && !strcmp(verb, "GET")) return text_channel_complete(target);
+    if (count == 2 && !strcmp(verb, "ALL"))
+        return !strcmp(target, "ON") || !strcmp(target, "OFF") || !strcmp(target, "TOGGLE");
+    if (count == 2 && (!strcmp(verb, "ON") || !strcmp(verb, "OFF") || !strcmp(verb, "TOGGLE")))
+        return text_channel_complete(target);
+    if (count == 3 && !strcmp(verb, "SET"))
+        return (!strcmp(target, "ALL") || text_channel_complete(target)) &&
+               (!strcmp(value, "ON") || !strcmp(value, "OFF") || !strcmp(value, "TOGGLE"));
+    return false;
 }
 
 /**
@@ -152,7 +195,7 @@ static int connect_server(const tcp_cfg_t *cfg)
         if (soerr != 0) { close(fd); return -1; }
     }
     fcntl(fd, F_SETFL, flags);
-    struct timeval tmo = { .tv_sec = 1, .tv_usec = 0 };
+    struct timeval tmo = { .tv_sec = 0, .tv_usec = 200000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof(tmo));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tmo, sizeof(tmo));
     return fd;
@@ -191,7 +234,9 @@ static void tcp_client_task(void *arg)
 
         char *hello = proto_build_hello();
         if (hello) {
-            write_line(hello);
+            char *text_hello = proto_text_response(hello);
+            write_line(text_hello ? text_hello : hello);
+            free(text_hello);
             free(hello);
         } else {
             close_socket();
@@ -203,6 +248,12 @@ static void tcp_client_task(void *arg)
             if (n == 0) break;                       /* 对端关闭 */
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                    if (rx_len && rx[0] != '{' && !memchr(rx, '\n', rx_len) &&
+                        !memchr(rx, '\r', rx_len)) {
+                        rx[rx_len] = 0;
+                        submit_line(rx);
+                        rx_len = 0;
+                    }
                     /* 收超时：检查心跳与配置变化 */
                     tcp_cfg_t c = config_get()->tcp;
                     if (c.keepalive_s > 0 &&
@@ -219,7 +270,7 @@ static void tcp_client_task(void *arg)
             }
             rx_len += (size_t)n;
             s_last_io_ms = now_ms();
-            /* 按换行切帧：一行一条 JSON，兼容 \r\n */
+            /* 按换行切帧，一行一条文本指令或兼容 JSON */
             char *start = rx;
             char *end = rx + rx_len;
             char *p = start;
@@ -232,8 +283,13 @@ static void tcp_client_task(void *arg)
                 p++;
             }
             size_t left = end > start ? (size_t)(end - start) : 0;
+            if (left && start == rx && rx[0] != '{') {
+                rx[left] = 0;
+                if (text_command_complete(rx)) left = 0;
+                if (left == 0) submit_line(rx);
+            }
             if (left == CONFIG_RELAY_TCP_RX_BUFFER) {
-                ESP_LOGW(TAG, "单行 JSON 超长，丢弃缓冲");
+                ESP_LOGW(TAG, "TCP command line too long, dropping buffered line");
                 left = 0;
             }
             if (left) memmove(rx, start, left);
@@ -250,15 +306,23 @@ static void tcp_client_task(void *arg)
 /** @brief 归一化层回投回调：把 ack/state/error 写回当前 TCP 服务器 */
 void tcp_adapter_send(const reply_route_t *r, const char *j, size_t l, void *u)
 {
-    (void)r; (void)l; (void)u;
+    (void)l; (void)u;
+    char *text = (r && r->text_mode) ? proto_text_response(j) : NULL;
+    if (text) {
+        int rc = write_line(text);
+        free(text);
+        if (rc < 0) ESP_LOGW(TAG, "TCP text reply failed");
+        return;
+    }
     if (write_line(j) < 0) ESP_LOGW(TAG, "回投失败（链路已断开）");
 }
 
-/** @brief 主动上报广播回调；由 tcp.always_broadcast 控制是否推送 */
+/** @brief 主动上报回调；仅 TCP 是选中通道时注册并调用 */
 void tcp_adapter_broadcast(const char *json)
 {
-    if (!config_get()->tcp.always_broadcast) return;
-    write_line(json);
+    char *text = proto_text_response(json);
+    write_line(text ? text : json);
+    free(text);
 }
 
 /** @brief 当前链路是否已连接 */
@@ -275,7 +339,7 @@ esp_err_t tcp_adapter_start(void)
     s_lock = xSemaphoreCreateMutex();
     if (!s_lock) return ESP_ERR_NO_MEM;
     proto_register_sender(PROTO_SRC_TCP, tcp_adapter_send, NULL);
-    proto_register_broadcast(tcp_adapter_broadcast);
+    proto_register_broadcast(PROTO_SRC_TCP, tcp_adapter_broadcast);
     if (xTaskCreate(tcp_client_task, "tcpcli", CONFIG_RELAY_TCP_TASK_STACK,
                     NULL, 4, &s_task) != pdPASS) return ESP_ERR_NO_MEM;
     ESP_LOGI(TAG, "TCP Client 适配器就绪: %s",
